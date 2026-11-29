@@ -1326,7 +1326,10 @@ ${prop?.iban || 'SA0380000201608010998877'}
     >();
     Object.entries(dateOverrides).forEach(([key, ov]) => {
       if (ov.status !== 'waiting_deposit' || !ov.waitingDepositExpiresAt || ov.waitingDepositExpiresAt <= nowTimestamp) return;
-      if (ov.waitingMarketerId !== currentMarketerId) return;
+      const mineHold =
+        ov.waitingMarketerId === currentMarketerId ||
+        (!ov.waitingMarketerId && !!currentMarketer && ov.waitingMarketerName === currentMarketer.name);
+      if (!mineHold) return;
       const date = key.slice(-10);
       const rest = key.slice(0, -11);
       const prop = properties.find((p) => rest === p.id || rest.startsWith(`${p.id}_`));
@@ -1350,7 +1353,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
       .map((g) => ({ ...g, dates: [...g.dates].sort() }))
       .sort((a, b) => a.dates[0].localeCompare(b.dates[0]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dateOverrides, nowTimestamp, properties, isRestrictedMarketer, currentMarketerId]);
+  }, [dateOverrides, nowTimestamp, properties, isRestrictedMarketer, currentMarketerId, currentMarketer]);
 
   return (
     <div className="pb-24 sm:pb-28 w-full max-w-[1920px] mx-auto px-2.5 sm:px-6 lg:px-8 pt-3 sm:pt-4 space-y-3.5 sm:space-y-5">
