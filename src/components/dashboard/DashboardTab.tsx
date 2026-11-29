@@ -285,6 +285,7 @@ export const DashboardTab: React.FC = () => {
   // Filter & search
   const [activeFilter, setActiveFilter] = useState<'all' | 'arrivals' | 'departures' | 'tracking'>('all');
   const [myBookingsView, setMyBookingsView] = useState<'confirmed' | 'waiting'>('confirmed');
+  const [myBookingsOpen, setMyBookingsOpen] = useState(false);
   const [trackingSubFilter, setTrackingSubFilter] = useState<'all' | 'todayDepartures'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [showAvailableProps, setShowAvailableProps] = useState(true);
@@ -1707,10 +1708,52 @@ ${prop?.iban || 'SA0380000201608010998877'}
         </section>
       )}
 
-      {/* ═══ حجوزاتي: مؤكدة / بانتظار العربون (للمسوق) ═══ */}
+      {/* ═══ حجوزاتي: بطاقة تفتح نافذة (للمسوق) ═══ */}
       {isRestrictedMarketer && (
-        <section className="lux-card p-4 space-y-3.5">
+        <section className="lux-card p-4 space-y-3">
           <Head title="حجوزاتي" icon={Calendar} tone="jade" count={myConfirmedBookings.length + myWaitingHolds.length} />
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => { setMyBookingsView('waiting'); setMyBookingsOpen(true); }}
+              className="rounded-2xl border border-amber-300/60 bg-amber-50 p-3 text-right active:scale-[0.98] transition"
+            >
+              <div className="text-[11px] font-bold text-amber-800">طلبات العربون المعلّقة</div>
+              <div className="text-2xl font-black text-amber-900 mt-1">{myWaitingHolds.length}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => { setMyBookingsView('confirmed'); setMyBookingsOpen(true); }}
+              className="rounded-2xl border border-emerald-300/60 bg-emerald-50 p-3 text-right active:scale-[0.98] transition"
+            >
+              <div className="text-[11px] font-bold text-emerald-800">الحجوزات المؤكدة القادمة</div>
+              <div className="text-2xl font-black text-emerald-900 mt-1">{myConfirmedBookings.length}</div>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {isRestrictedMarketer && myBookingsOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4"
+          onClick={() => setMyBookingsOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-3xl max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#f7f3ee] p-4 space-y-3.5 shadow-2xl"
+            dir="rtl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <Head title="متابعة حجوزاتي" icon={Calendar} tone="jade" count={myConfirmedBookings.length + myWaitingHolds.length} />
+              <button
+                type="button"
+                aria-label="إغلاق"
+                onClick={() => setMyBookingsOpen(false)}
+                className="shrink-0 w-9 h-9 rounded-full bg-white border border-black/10 text-lg font-bold"
+              >
+                ×
+              </button>
+            </div>
           <Seg
             compact
             label="نوع الحجوزات"
@@ -1736,7 +1779,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                           <bdi dir="ltr">{bk.customerPhone}</bdi>
                         </span>
                       </span>
-                      <Act small tone="ink" icon={Eye} label="العقد" onClick={() => setPrintableContractBooking(bk)} />
+                      <Act small tone="ink" icon={Eye} label="العقد" onClick={() => { setMyBookingsOpen(false); setPrintableContractBooking(bk); }} />
                     </div>
                     <Infos cols={2}>
                       <Info label="العقار" value={bk.sectionName ? `${bk.propertyName} (${bk.sectionName})` : bk.propertyName} />
@@ -1785,6 +1828,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       label="فتح في التقويم لتأكيد الحجز"
                       onClick={() => {
                         setSelectedPropertyId(h.propertyId);
+                        setMyBookingsOpen(false);
                         setActiveTab('calendar');
                       }}
                     />
@@ -1793,7 +1837,11 @@ ${prop?.iban || 'SA0380000201608010998877'}
               })}
             </div>
           )}
-        </section>
+            <p className="text-[11px] text-slate-500 text-center">
+              الحجوزات المنتهية تجدها في صفحة «الأمور المالية».
+            </p>
+          </div>
+        </div>
       )}
 
       {/* ═══ كل الحجوزات النشطة ═══ */}
