@@ -1,0 +1,26 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+
+# Environment & Secret files (Never commit real keys or passwords)
+.env*
+!.env.example
+*.local
+
+# Local Data & Database stores (Protects real bookings and marketer records)
+public/api/data/*.json
+public/uploads/
+.runtime/
+
+# Android Studio & Mobile App local configs & keystores
+.gradle/
+local.properties
+*.keystore
+*.jks
+google-services.json
+.idea/
+*.iml
+.firebase/

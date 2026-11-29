@@ -1,0 +1,55 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isVerifiedGoogleUser() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+
+    function isOwnerEmail() {
+      return isVerifiedGoogleUser() &&
+        request.auth.token.email.lower() == 'sakt2008@gmail.com';
+    }
+
+    // موظف معتمد فقط: المالك أو بريد مسجل في دليل authorizedUsers
+    function isAuthorizedStaff() {
+      return isVerifiedGoogleUser() && (
+        isOwnerEmail() ||
+        firestore.exists(/databases/(default)/documents/authorizedUsers/$(request.auth.token.email.lower()))
+      );
+    }
+
+    function isSafeMediaName(fileName) {
+      return fileName is string &&
+        fileName.size() >= 1 &&
+        fileName.size() <= 240 &&
+        !fileName.matches('.*\\.(html?|svgz?|xml|xhtml|js|mjs|cjs|php|sh|exe)$');
+    }
+
+    match /amasa_media/images/{fileName} {
+      allow read: if isAuthorizedStaff();
+      allow create, update: if isAuthorizedStaff() &&
+        isSafeMediaName(fileName) &&
+        request.resource != null &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif|heic|heif)');
+      allow delete: if isOwnerEmail();
+    }
+
+    match /amasa_media/videos/{fileName} {
+      allow read: if isAuthorizedStaff();
+      allow create, update: if isAuthorizedStaff() &&
+        isSafeMediaName(fileName) &&
+        request.resource != null &&
+        request.resource.size <= 120 * 1024 * 1024 &&
+        request.resource.contentType.matches('video/(mp4|webm|quicktime|x-m4v|3gpp|x-msvideo)');
+      allow delete: if isOwnerEmail();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

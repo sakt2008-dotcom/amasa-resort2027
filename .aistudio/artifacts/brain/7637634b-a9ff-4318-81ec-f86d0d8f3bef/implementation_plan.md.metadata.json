@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for enforcing strict Property -> Unit -> Section hierarchy in Add Property and Property Details views, hiding unit-merging from Unit type, supporting standalone units or flexible 2+ sections inside a unit, and preventing nested units inside units.",
+  "updatedAt":  "2026-11-24T07:34:34.168713860Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}
