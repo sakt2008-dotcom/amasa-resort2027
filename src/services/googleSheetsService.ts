@@ -204,10 +204,6 @@ export const createAppSheetSpreadsheet = async (
     'سعر_وسط_الأسبوع',
     'سعر_نهاية_الأسبوع',
     'عدد_الوحدات',
-    'السعة',
-    'الغرف',
-    'الحمامات',
-    'المساحة_م2',
     'حساب_الآيبان',
   ];
 
@@ -226,7 +222,7 @@ export const createAppSheetSpreadsheet = async (
   const headerData = [
     { range: 'الحجوزات!A1:AC1', values: [bookingsHeaders] },
     { range: 'حركات_الدخول_والخروج!A1:O1', values: [movementsHeaders] },
-    { range: 'العقارات_والوحدات!A1:K1', values: [propertiesHeaders] },
+    { range: 'العقارات_والوحدات!A1:G1', values: [propertiesHeaders] },
     { range: 'المسوقين_والعمولات!A1:H1', values: [marketersHeaders] },
   ];
 
@@ -396,10 +392,6 @@ export const syncAllDataToSheet = async (
     p.basePriceWeekday,
     p.basePriceWeekend,
     p.subUnitsCount,
-    p.capacity,
-    p.bedrooms,
-    p.bathrooms,
-    p.areaM2,
     p.iban,
   ]);
 
@@ -428,7 +420,7 @@ export const syncAllDataToSheet = async (
         values: movementsRows.length > 0 ? movementsRows : [['']],
       },
       {
-        range: `العقارات_والوحدات!A2:K${Math.max(2, propertiesRows.length + 1)}`,
+        range: `العقارات_والوحدات!A2:G${Math.max(2, propertiesRows.length + 1)}`,
         values: propertiesRows.length > 0 ? propertiesRows : [['']],
       },
       {

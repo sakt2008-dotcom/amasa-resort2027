@@ -15,6 +15,7 @@ import { fillTemplate, useApp } from '../../context/AppContext';
 import {
   buildDefaultUnitContractTemplate,
   CONTRACT_TEMPLATE_VARIABLES,
+  DEFAULT_CONTRACT_TERMS,
 } from '../../lib/propertyUtils';
 import { openExternalUrlSafely } from '../../lib/customerLinks';
 import { Head, Row, Acts, Act, Acc, Tag, IconBtn } from '../ui/kit';
@@ -55,12 +56,15 @@ export const UnitContractTemplateCard: React.FC<UnitContractTemplateCardProps> =
     ? property.contractTemplate
     : messageTemplates.contract?.trim() || fallbackDefault;
 
+  // الشروط الفعلية المستخدمة في العقد (نفس ترتيب resolveContractTemplateAndTerms)
+  const propertyTerms =
+    property.contractTerms && property.contractTerms.length > 0 ? property.contractTerms : DEFAULT_CONTRACT_TERMS;
   const savedTerms =
     mode === 'section'
       ? section?.contractTerms && section.contractTerms.length > 0
         ? section.contractTerms
-        : property.contractTerms || []
-      : property.contractTerms || [];
+        : propertyTerms
+      : propertyTerms;
 
   const [draftTemplate, setDraftTemplate] = useState<string>(initialDisplayTemplate);
   const [draftTerms, setDraftTerms] = useState<string[]>(savedTerms);
@@ -85,12 +89,14 @@ export const UnitContractTemplateCard: React.FC<UnitContractTemplateCardProps> =
       ? property.contractTemplate
       : messageTemplates.contract?.trim() || fallbackDefault;
 
+    const nextPropertyTerms =
+      property.contractTerms && property.contractTerms.length > 0 ? property.contractTerms : DEFAULT_CONTRACT_TERMS;
     const nextTerms =
       mode === 'section'
         ? section?.contractTerms && section.contractTerms.length > 0
           ? section.contractTerms
-          : property.contractTerms || []
-        : property.contractTerms || [];
+          : nextPropertyTerms
+        : nextPropertyTerms;
 
     setDraftTemplate(nextDisplay);
     setDraftTerms([...nextTerms]);
@@ -166,9 +172,10 @@ export const UnitContractTemplateCard: React.FC<UnitContractTemplateCardProps> =
           : property.name,
       اسم_القسم: mode === 'section' && section ? section.name : 'كامل العقار',
       تاريخ_الدخول: 'الخميس 15 أكتوبر 2026 م',
-      وقت_الدخول: property.checkInTimeText || 'الساعة 4:00 عصراً',
+      وقت_الدخول: property.checkInTimeText || 'الساعة ٥ م',
       تاريخ_الخروج: 'الجمعة 16 أكتوبر 2026 م',
-      وقت_الخروج: property.checkOutTimeText || 'الساعة 2:00 ظهراً',
+      وقت_الخروج: property.checkOutTimeText || 'الساعة ٢ م',
+      وقت_الفطور: property.breakfastTimeText || 'من 8:00 إلى 10:00 صباحاً',
       عدد_الليالي: 1,
       المبلغ_الإجمالي: samplePrice,
       مبلغ_العربون: deposit,
@@ -180,9 +187,14 @@ export const UnitContractTemplateCard: React.FC<UnitContractTemplateCardProps> =
 
   const handleSave = () => {
     if (mode === 'section' && section) {
+      // لا نكرر نص العقار داخل القسم: ما يطابق الموروث يُحفظ فارغاً ليبقى مرتبطاً بالعقار
+      const inheritedTemplate =
+        property.contractTemplate?.trim() || messageTemplates.contract?.trim() || fallbackDefault;
+      const sameTemplate = draftTemplate.trim() === inheritedTemplate.trim();
+      const sameTerms = JSON.stringify(draftTerms) === JSON.stringify(propertyTerms);
       updatePropertySection(property.id, section.id, {
-        contractTemplate: draftTemplate.trim(),
-        contractTerms: draftTerms,
+        contractTemplate: sameTemplate ? '' : draftTemplate.trim(),
+        contractTerms: sameTerms ? [] : draftTerms,
       });
       onSaved?.(`تم حفظ قالب صيغة العقد لقسم "${section.name}" بشكل مستقل`);
     } else {

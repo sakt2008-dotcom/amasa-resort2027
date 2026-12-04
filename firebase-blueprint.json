@@ -108,7 +108,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "maxLength": 200 },
-        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "template"] },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "verified", "template"] },
         "amount": { "type": "number" },
         "record": { "type": "object" },
         "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -125,7 +125,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "maxLength": 200 },
-        "status": { "type": "string", "enum": ["pending", "approved", "paid", "rejected"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "transferred", "paid", "rejected"] },
         "amount": { "type": "number" },
         "record": { "type": "object" },
         "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },

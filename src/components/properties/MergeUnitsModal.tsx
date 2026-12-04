@@ -1,22 +1,9 @@
 import React, { useState, useMemo } from 'react';
-import {
-  GitMerge,
-  X,
-  CheckCircle2,
-  CalendarDays,
-  Link2,
-  DollarSign,
-  ShieldCheck,
-  Building2,
-  Sparkles,
-  Layers,
-  AlertCircle,
-  Check,
-} from 'lucide-react';
+import { GitMerge, X, CheckCircle2, AlertCircle, ChevronDown, Check, Plus, RotateCcw, Layers } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { Property } from '../../types';
-import { Sheet, Field, Acts, Act, Infos, Info, Head, Row, Face, Tag, Tile } from '../ui/kit';
-import { fmtN } from '../../lib/format';
+import { buildDefaultUnitContractTemplate } from '../../lib/propertyUtils';
+import { Sheet, Field, Acts, Act, IconBtn, Face, Tag } from '../ui/kit';
 
 interface MergeUnitsModalProps {
   isOpen: boolean;
@@ -24,191 +11,172 @@ interface MergeUnitsModalProps {
   onSuccess?: (newMergedUnit: Property) => void;
 }
 
+const DEFAULT_GROUP_TERMS = [
+  'هذا العقد يشمل المجموعة بكامل وحداتها المختارة.',
+  'يلتزم المستأجر بالمحافظة على جميع مرافق الوحدات.',
+];
+
+/** نموذج إضافة مجموعة: اسم + وحدات موجودة (قائمة منسدلة) + قالب العقد + شروط المجموعة */
 export const MergeUnitsModal: React.FC<MergeUnitsModalProps> = ({ isOpen, onClose, onSuccess }) => {
   const { properties, addProperty, setSelectedPropertyId } = useApp();
 
-  // List of candidate units (exclude units that are already merged)
   const availableUnits = useMemo(() => {
-    return properties.filter((p) => !p.isMergedProperty);
+    // الوحدة تتبع مجموعة واحدة فقط: نستبعد المجموعات والوحدات المرتبطة مسبقاً
+    const linked = new Set<string>();
+    properties.forEach((p) => {
+      [...(p.mergedPropertyIds || []), ...(p.mergedConfig?.linkedPropertyIds || [])].forEach((id) => linked.add(id));
+    });
+    return properties.filter((p) => !p.isMergedProperty && !linked.has(p.id));
   }, [properties]);
 
+  const [name, setName] = useState('');
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([]);
-  const [mergedName, setMergedName] = useState('');
-  const [mergedCode, setMergedCode] = useState(() => `#MG-${Math.floor(1000 + Math.random() * 9000)}`);
-  const [customWeekdayPrice, setCustomWeekdayPrice] = useState<number | ''>('');
-  const [customWeekendPrice, setCustomWeekendPrice] = useState<number | ''>('');
-  const [customDeposit, setCustomDeposit] = useState<number>(300);
-  const [customInsurance, setCustomInsurance] = useState<number>(500);
-  const [notes, setNotes] = useState('');
+  // الوحدات ذات الأقسام: يجب تحديد القسم أو القسمين معاً
+  const [sectionSel, setSectionSel] = useState<Record<string, string[]>>({});
+  const [open, setOpen] = useState(false);
+  const [contractTouched, setContractTouched] = useState(false);
+  const [contractTemplate, setContractTemplate] = useState('');
+  const [terms, setTerms] = useState<string[]>([...DEFAULT_GROUP_TERMS]);
+  const [newTerm, setNewTerm] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Computed data from selected units
-  const selectedUnits = useMemo(() => {
-    return availableUnits.filter((u) => selectedUnitIds.includes(u.id));
-  }, [availableUnits, selectedUnitIds]);
+  const selectedUnits = useMemo(
+    () => selectedUnitIds.map((id) => availableUnits.find((u) => u.id === id)).filter((u): u is Property => Boolean(u)),
+    [availableUnits, selectedUnitIds]
+  );
 
-  const autoWeekdayPrice = useMemo(() => {
-    // سعر الوحدة = مجموع أسعار أقسامها إن كان لها قسمان فأكثر
-    return selectedUnits.reduce((acc, u) => {
-      const secs = u.sections || [];
-      return acc + (secs.length >= 2 ? secs.reduce((a, x) => a + (Number(x.priceWeekday) || 0), 0) : u.basePriceWeekday || 0);
-    }, 0);
-  }, [selectedUnits]);
+  const defaultTemplate = buildDefaultUnitContractTemplate({ unitLabel: name.trim() || 'اسم المجموعة' });
+  const templateValue = contractTouched ? contractTemplate : defaultTemplate;
 
-  const autoWeekendPrice = useMemo(() => {
-    return selectedUnits.reduce((acc, u) => {
-      const secs = u.sections || [];
-      return acc + (secs.length >= 2 ? secs.reduce((a, x) => a + (Number(x.priceWeekend) || 0), 0) : u.basePriceWeekend || 0);
-    }, 0);
-  }, [selectedUnits]);
-
-  const autoCapacity = useMemo(() => {
-    return selectedUnits.reduce((acc, u) => acc + (u.capacity || 20), 0);
-  }, [selectedUnits]);
-
-  // Handle toggling unit selection
-  const handleToggleUnit = (unitId: string) => {
+  // اختيار الوحدة من القائمة ثم إغلاقها مباشرة
+  const toggleUnit = (id: string) => {
     setErrorMsg(null);
-    const target = availableUnits.find((u) => u.id === unitId);
-    const first = availableUnits.find((u) => u.id === selectedUnitIds[0]);
-    if (!selectedUnitIds.includes(unitId) && first && target && (first.location || '').trim() !== (target.location || '').trim()) {
-      setErrorMsg('وحدات العقار الواحد يجب أن تكون في موقع واحد، ولا يمكن دمج وحدات في مواقع متفرقة.');
-      return;
+    setSelectedUnitIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    const u = availableUnits.find((x) => x.id === id);
+    if (u && (u.sections || []).length > 0) {
+      setSectionSel((prev) => (prev[id] ? prev : { ...prev, [id]: (u.sections || []).map((s) => s.id) }));
     }
-    let nextIds: string[];
-    if (selectedUnitIds.includes(unitId)) {
-      nextIds = selectedUnitIds.filter((id) => id !== unitId);
-    } else {
-      nextIds = [...selectedUnitIds, unitId];
-    }
-    setSelectedUnitIds(nextIds);
-
-    const chosen = availableUnits.filter((u) => nextIds.includes(u.id));
-    if (chosen.length >= 2) {
-      const sumWd = chosen.reduce((acc, c) => acc + (c.basePriceWeekday || 0), 0);
-      const sumWe = chosen.reduce((acc, c) => acc + (c.basePriceWeekend || 0), 0);
-      setCustomWeekdayPrice(sumWd);
-      setCustomWeekendPrice(sumWe);
-      setCustomDeposit(Math.max(...chosen.map((c) => c.defaultDeposit || 300)));
-      setCustomInsurance(Math.max(...chosen.map((c) => c.insuranceAmount || 500)));
-    }
+    setOpen(false);
   };
 
-  const handleConfirmMerge = (e: React.FormEvent) => {
+  const toggleSection = (unitId: string, secId: string) => {
+    setSectionSel((prev) => {
+      const cur = prev[unitId] || [];
+      return { ...prev, [unitId]: cur.includes(secId) ? cur.filter((s) => s !== secId) : [...cur, secId] };
+    });
+  };
+
+  const addTerm = () => {
+    const t = newTerm.trim();
+    if (!t) return;
+    setTerms((p) => [...p, t]);
+    setNewTerm('');
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!name.trim()) {
+      setErrorMsg('أدخل اسم المجموعة (مثل: المزرعة)');
+      return;
+    }
+    if (properties.some((p) => (p.name || '').replace(/\s+/g, ' ').trim() === name.replace(/\s+/g, ' ').trim())) {
+      setErrorMsg('الاسم (' + name.trim() + ') موجود مسبقاً. اختر اسماً مختلفاً.');
+      return;
+    }
     if (selectedUnitIds.length < 2) {
-      setErrorMsg('يجب اختيار وحدتين (استراحتين) على الأقل للدمج');
+      setErrorMsg('اختر وحدتين على الأقل لتكوين المجموعة');
       return;
     }
-    if (!mergedName.trim() || mergedName.trim().startsWith('دمج (')) {
-      setErrorMsg('يجب تسمية العقار المدمج باسم خاص به (مثل: المزرعة)');
-      return;
+    for (const u of selectedUnits) {
+      if ((u.sections || []).length > 0 && (sectionSel[u.id] || []).length === 0) {
+        setErrorMsg('حدّد القسم أو القسمين معاً للوحدة «' + u.name + '»');
+        return;
+      }
     }
 
-    if (new Set(selectedUnits.map((u) => (u.location || '').trim())).size > 1) {
-      setErrorMsg('وحدات العقار الواحد يجب أن تكون في موقع واحد.');
-      return;
-    }
-    const unit1 = selectedUnits[0];
-    const unit2 = selectedUnits[1];
+    const sectionSelections: Record<string, string[]> = {};
+    selectedUnits.forEach((u) => {
+      if ((u.sections || []).length > 0) sectionSelections[u.id] = sectionSel[u.id] || [];
+    });
 
-    const finalWeekdayPrice = autoWeekdayPrice || 2000;
-    const finalWeekendPrice = autoWeekendPrice || 2800;
+    // الأسعار تُضبط من صفحاتها الخاصة؛ هنا قيمة ابتدائية = مجموع أسعار الوحدات (أو أقسامها المختارة)
+    const priceOf = (u: Property, key: 'priceWeekday' | 'priceWeekend', base: number) => {
+      const secs = (u.sections || []).filter((s) => (sectionSelections[u.id] || []).includes(s.id));
+      return secs.length > 0 ? secs.reduce((a, s) => a + (Number(s[key]) || 0), 0) : base;
+    };
+    const wd = selectedUnits.reduce((a, u) => a + priceOf(u, 'priceWeekday', u.basePriceWeekday || 0), 0);
+    const we = selectedUnits.reduce((a, u) => a + priceOf(u, 'priceWeekend', u.basePriceWeekend || 0), 0);
+    const first = selectedUnits[0];
+    const ids = selectedUnitIds;
+    const cleanTerms = terms.map((t) => t.trim()).filter(Boolean);
 
-    const mergedUnitData: Partial<Property> & { name: string; basePriceWeekday: number } = {
-      name: mergedName.trim(),
-      code: mergedCode,
-      subtitle: `عقار مدمج شامل: (${selectedUnits.map((u) => u.name).join(' + ')})`,
-      location: unit1.location || 'الرياض',
-      coordinates: unit1.coordinates,
+    const created = addProperty({
+      name: name.trim(),
+      subtitle: 'مجموعة: (' + selectedUnits.map((u) => u.name).join(' + ') + ')',
+      location: first.location,
+      googleMapsUrl: first.googleMapsUrl,
+      coordinates: first.coordinates,
       isPublished: true,
       subUnitsCount: selectedUnits.length,
-      capacity: autoCapacity,
-      bedrooms: selectedUnits.reduce((acc, u) => acc + (u.bedrooms || 2), 0),
-      bathrooms: selectedUnits.reduce((acc, u) => acc + (u.bathrooms || 2), 0),
-      areaM2: selectedUnits.reduce((acc, u) => acc + (u.areaM2 || 400), 0),
-      poolType: 'مسابح متعددة مدمجة مع مرافق ترفيهية متكاملة',
-      basePriceWeekday: finalWeekdayPrice,
-      basePriceWeekend: finalWeekendPrice,
-      defaultDeposit: customDeposit,
-      insuranceAmount: customInsurance,
-      coverImage: unit1.coverImage || unit2?.coverImage || 'https://images.unsplash.com/photo-1580587771525-78b9dba3b914?auto=format&fit=crop&w=1200&q=80',
-      images: [], // وسائط العقار تُجمَّع تلقائيًا من وحداته
-      features: [
-        `دمج كامل بين استراحات: ${selectedUnits.map((u) => u.name).join(' و ')}`,
-        'ربط تقويمي فوري وتزامن الإتاحة آلياً',
-        'مجالس ضيافة متعددة ومسابح وجلسات خارجية فسيحة',
-        'خصوصية تامة لجميع الأقسام والوحدات المدمجة',
-      ],
-      // Merged Configuration & Strict Calendar Linkage
+      basePriceWeekday: wd || 1000,
+      basePriceWeekend: we || 1400,
+      defaultDeposit: Math.max(...selectedUnits.map((u) => u.defaultDeposit || 300)),
+      insuranceAmount: Math.max(...selectedUnits.map((u) => u.insuranceAmount || 500)),
+      coverImage: first.coverImage || selectedUnits[1]?.coverImage || '',
+      images: [],
+      hasBreakfast: selectedUnits.some((u) => u.hasBreakfast),
+      hasCoordinatorServices: selectedUnits.some((u) => u.hasCoordinatorServices),
+      bankName: first.bankName,
+      accountHolder: first.accountHolder,
+      iban: first.iban,
+      bankQrImage: first.bankQrImage,
       isMergedProperty: true,
-      mergedPropertyIds: selectedUnitIds,
+      mergedPropertyIds: ids,
       mergedConfig: {
         isMerged: true,
         mergeType: 'linked_properties',
-        linkedPropertyIds: selectedUnitIds,
+        linkedPropertyIds: ids,
         linkedPropertyNames: selectedUnits.map((u) => u.name),
         requireBothAvailable: true,
+        sectionSelections,
       },
-      contractTerms: [
-        `هذا العقد يشمل العقار المدمج بالكامل (${selectedUnits.map((u) => u.name).join(' + ')}).`,
-        'يلتزم المستأجر بالمحافظة على جميع مرافق الوحدتين المدمجتين.',
-        'يُعاد مبلغ التأمين كاملاً بعد فحص الوحدتين والتأكد من سلامتهما.',
-      ],
-      notes: notes.trim(),
-    };
-
-    const createdProp = addProperty(mergedUnitData);
-    setSelectedPropertyId(createdProp.id);
-
-    setSuccessMsg('✓ تم إنشاء العقار المدمج بنجاح وتفعيل ربط التقويم التلقائي بين الوحدات!');
-    if (onSuccess) {
-      onSuccess(createdProp);
-    }
+      contractTemplate: contractTouched && contractTemplate.trim() ? contractTemplate : defaultTemplate,
+      contractTerms: cleanTerms,
+    });
+    setSelectedPropertyId(created.id);
+    setSuccessMsg('✓ تم إنشاء المجموعة وربط التقويم بين وحداتها');
+    onSuccess?.(created);
     setTimeout(() => {
       onClose();
       setSuccessMsg(null);
-    }, 1500);
+    }, 1200);
   };
 
   if (!isOpen) return null;
-
-  const canSubmit = selectedUnitIds.length >= 2 && Boolean(mergedName.trim());
 
   return (
     <Sheet
       wide
       lockBackdrop
-      title="دمج وحدتين"
+      title="إضافة مجموعة جديدة"
       icon={GitMerge}
       tone="amy"
       onClose={onClose}
       footer={
         <Acts cols={2}>
-          <Act
-            submit
-            form="merge-form"
-            tone="ink"
-            icon={GitMerge}
-            label="دمج وإنشاء"
-            title="تأكيد دمج الوحدتين وإنشاء العقار المدمج"
-            disabled={!canSubmit}
-          />
+          <Act submit form="merge-form" tone="ink" icon={GitMerge} label="حفظ المجموعة" disabled={!name.trim() || selectedUnitIds.length < 2} />
           <Act tone="line" icon={X} label="إلغاء" onClick={onClose} />
         </Acts>
       }
     >
-      <form id="merge-form" onSubmit={handleConfirmMerge} className="flex flex-col gap-3">
-        <p className="kt-note">سمِّ العقار المدمج، واختر الاستراحات؛ ويُربط التقويم بينها تلقائياً.</p>
-
+      <form id="merge-form" onSubmit={handleSubmit} className="flex flex-col gap-3">
         {errorMsg && (
           <div className="kt-err" role="alert">
             <AlertCircle size={20} strokeWidth={1.8} className="shrink-0" />
             <span>{errorMsg}</span>
           </div>
         )}
-
         {successMsg && (
           <div className="kt-ok" role="status">
             <span className="flex items-center gap-2 text-[14px] font-extrabold" style={{ color: '#0e5a49' }}>
@@ -218,89 +186,122 @@ export const MergeUnitsModal: React.FC<MergeUnitsModalProps> = ({ isOpen, onClos
           </div>
         )}
 
-        {/* 1) الاسم والكود */}
-        <div className="kt-fields">
-          <Field label="اسم العقار المدمج" hint="مطلوب" className="kt-wide">
-            <input
-              type="text"
-              required
-              placeholder="مثال: المزرعة"
-              value={mergedName}
-              onChange={(e) => setMergedName(e.target.value)}
-              className="kt-input"
-            />
-          </Field>
-          <Field label="الكود" className="kt-wide">
-            <input type="text" dir="ltr" value={mergedCode} onChange={(e) => setMergedCode(e.target.value)} className="kt-input kt-num" />
-          </Field>
-        </div>
+        {/* 1) اسم المجموعة */}
+        <Field label="اسم المجموعة" hint="مطلوب">
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="مثال: المزرعة" className="kt-input" />
+        </Field>
 
-        {/* 2) الوحدات */}
-        <Head title="الوحدات المراد دمجها" icon={Layers} count={`${selectedUnitIds.length}/${availableUnits.length}`} />
-        {selectedUnitIds.length < 2 && <p className="kt-note">اختر وحدتين على الأقل.</p>}
-        {availableUnits.map((u) => {
-          const isSelected = selectedUnitIds.includes(u.id);
-          return (
-            <button
-              key={u.id}
-              type="button"
-              aria-pressed={isSelected}
-              onClick={() => handleToggleUnit(u.id)}
-              className={`kt-bk text-start cursor-pointer lx-press ${isSelected ? 'kt-on' : ''}`}
-            >
+        {/* 2) الوحدات: شريط منسدل يُغلق بعد كل اختيار */}
+        <div className="kt-sub">
+          <p className="kt-sub-t">وحدات المجموعة ({selectedUnitIds.length})</p>
+          <button type="button" onClick={() => setOpen((v) => !v)} className="kt-input flex items-center justify-between cursor-pointer" aria-expanded={open}>
+            <span>{selectedUnitIds.length ? 'إضافة وحدة أخرى…' : 'اختر الوحدات…'}</span>
+            <ChevronDown size={18} strokeWidth={1.8} style={{ transform: open ? 'rotate(180deg)' : undefined }} />
+          </button>
+          {open && (
+            <div className="kt-bk" role="listbox">
+              {availableUnits.length === 0 && <p className="kt-note">لا توجد وحدات متاحة. أضف وحدات أولاً.</p>}
+              {availableUnits.map((u) => {
+                const on = selectedUnitIds.includes(u.id);
+                return (
+                  <button
+                    key={u.id}
+                    type="button"
+                    role="option"
+                    aria-selected={on}
+                    onClick={() => toggleUnit(u.id)}
+                    className={'kt-bk-h w-full text-start cursor-pointer lx-press ' + (on ? 'kt-on' : '')}
+                  >
+                    <Face src={u.coverImage} name={u.name} size={36} square />
+                    <span className="kt-row-t">
+                      <span className="kt-row-n">{u.name}</span>
+                    </span>
+                    {on && <Check size={18} strokeWidth={2.2} color="#0e5a49" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {selectedUnits.map((u) => (
+            <div key={u.id} className="kt-bk">
               <div className="kt-bk-h">
-                <Face src={u.coverImage} name={u.name} size={44} square />
+                <Face src={u.coverImage} name={u.name} size={40} square />
                 <span className="kt-row-t">
                   <span className="kt-row-n">{u.name}</span>
-                  <span className="kt-row-s">سعة {fmtN(u.capacity || 20)}</span>
                 </span>
-                <Tag tone="gray" mono>
-                  {fmtN(u.basePriceWeekday)} ر.س
-                </Tag>
-                <Tile icon={Check} tone={isSelected ? 'jade' : 'gray'} size={32} />
+                <IconBtn icon={X} tone="garn" label={'إزالة ' + u.name} onClick={() => toggleUnit(u.id)} />
               </div>
-            </button>
-          );
-        })}
-
-        {/* 3) التسعير المدمج */}
-        {selectedUnitIds.length >= 2 && (
-          <div className="kt-sub">
-            <p className="kt-sub-t">السعر = مجموع أسعار الوحدات</p>
-            <Infos cols={2}>
-              <Info hi label="وسط الأسبوع" value={`${fmtN(autoWeekdayPrice)} ر.س`} />
-              <Info hi label="الويكند" value={`${fmtN(autoWeekendPrice)} ر.س`} />
-            </Infos>
-            <div className="kt-fields">
-              <Field label="العربون">
-                <input
-                  type="number"
-                  min="0"
-                  inputMode="numeric"
-                  value={customDeposit}
-                  onChange={(e) => setCustomDeposit(Math.max(0, Number(e.target.value)))}
-                  className="kt-input kt-num"
-                />
-              </Field>
-              <Field label="مبلغ التأمين">
-                <input
-                  type="number"
-                  min="0"
-                  inputMode="numeric"
-                  value={customInsurance}
-                  onChange={(e) => setCustomInsurance(Math.max(0, Number(e.target.value)))}
-                  className="kt-input kt-num"
-                />
-              </Field>
+              {(u.sections || []).length > 0 && (
+                <div className="flex flex-wrap gap-2 mt-2">
+                  <p className="kt-note w-full">حدّد القسم أو القسمين معاً:</p>
+                  {(u.sections || []).map((s) => {
+                    const on = (sectionSel[u.id] || []).includes(s.id);
+                    return (
+                      <button key={s.id} type="button" aria-pressed={on} onClick={() => toggleSection(u.id, s.id)} className="cursor-pointer">
+                        <Tag tone={on ? 'jade' : 'gray'}>{(on ? '✓ ' : '') + (s.name || s.title)}</Tag>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          ))}
+        </div>
 
-        {/* ربط التقويم التلقائي */}
-        <Head title="ربط التقويم التلقائي" icon={Link2} />
-        <Row icon={Link2} tone="amy" title="حجز الوحدة الأولى" sub="يُقفل العقار المدمج تلقائياً" />
-        <Row icon={Link2} tone="amy" title="حجز الوحدة الثانية" sub="يُقفل العقار المدمج تلقائياً" />
-        <Row icon={Link2} tone="jade" title="حجز العقار المدمج" sub="يُقفل تقويم الوحدتين معاً" />
+        {/* 3) قالب العقد */}
+        <div className="kt-sub">
+          <p className="kt-sub-t">قالب عقد المجموعة</p>
+          <textarea
+            aria-label="قالب عقد المجموعة"
+            rows={8}
+            value={templateValue}
+            onChange={(e) => {
+              setContractTouched(true);
+              setContractTemplate(e.target.value);
+            }}
+            className="kt-input kt-ta"
+          />
+          {contractTouched && (
+            <Act tone="soft" icon={RotateCcw} label="الصيغة الافتراضية" onClick={() => { setContractTouched(false); setContractTemplate(''); }} />
+          )}
+          <p className="kt-note">
+            <Layers size={16} strokeWidth={1.8} className="inline-block align-text-bottom me-1.5" />
+            عند حجز المجموعة تُدمج شروطها مع شروط كل وحدة، والشرط المتشابه يُسجَّل مرة واحدة.
+          </p>
+        </div>
+
+        {/* 4) شروط المجموعة */}
+        <div className="kt-sub">
+          <p className="kt-sub-t">شروط المجموعة في العقد</p>
+          {terms.map((t, i) => (
+            <div key={i} className="flex items-start gap-2">
+              <textarea
+                aria-label={'الشرط ' + (i + 1)}
+                rows={2}
+                value={t}
+                onChange={(e) => setTerms((p) => p.map((x, j) => (j === i ? e.target.value : x)))}
+                className="kt-input kt-ta flex-1 min-w-0"
+              />
+              <IconBtn icon={X} tone="garn" label={'حذف الشرط ' + (i + 1)} onClick={() => setTerms((p) => p.filter((_, j) => j !== i))} />
+            </div>
+          ))}
+          <input
+            type="text"
+            aria-label="شرط جديد"
+            value={newTerm}
+            onChange={(e) => setNewTerm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                addTerm();
+              }
+            }}
+            placeholder="أدخل شرطاً جديداً"
+            className="kt-input"
+          />
+          <Act tone="soft" icon={Plus} label="إضافة شرط" disabled={!newTerm.trim()} onClick={addTerm} />
+        </div>
       </form>
     </Sheet>
   );

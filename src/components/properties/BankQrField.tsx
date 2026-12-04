@@ -1,7 +1,35 @@
 import React, { useState } from 'react';
-import { QrCode, Trash2, UploadCloud } from 'lucide-react';
+import { Check, Copy, QrCode, Trash2, UploadCloud } from 'lucide-react';
 import { compressImageFile } from '../../lib/mediaStorage';
 import { Act } from '../ui/kit';
+
+/** زر نسخ الآيبان (بدون مسافات) إلى الحافظة */
+export const CopyIbanButton: React.FC<{ iban?: string; className?: string }> = ({ iban, className }) => {
+  const [done, setDone] = useState(false);
+  const clean = (iban || '').replace(/\s+/g, '');
+  if (!clean) return null;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(clean);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = clean;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* ignore */ }
+      document.body.removeChild(ta);
+    }
+    setDone(true);
+    setTimeout(() => setDone(false), 1800);
+  };
+  return (
+    <button type="button" onClick={copy} className={className} aria-label="نسخ الآيبان"
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 10, border: '1px solid #C9A24D', background: done ? '#E8F5EE' : '#FFF8E6', color: done ? '#0F6B4B' : '#6B4F10', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+      {done ? <Check size={14} /> : <Copy size={14} />}
+      {done ? 'تم النسخ' : 'نسخ الآيبان'}
+    </button>
+  );
+};
 
 /** رفع صورة رمز QR الخاص بالحساب البنكي (يؤخذ من تطبيق البنك) */
 export const BankQrField: React.FC<{ value?: string; onChange: (dataUrl: string) => void }> = ({ value, onChange }) => {

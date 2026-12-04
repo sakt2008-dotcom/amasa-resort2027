@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import {
   findEstateParent,
   getEstateOptions,
@@ -12,6 +12,7 @@ import {
   getPropertyKind,
   getHierarchyLabels,
 } from '../../lib/propertyUtils';
+import { getEffectiveMedia } from '../../lib/propertyAggregate';
 import { PropertySelect } from '../shared/PropertySelect';
 import { DepositRequestPdfPanel, DepositPdfInput } from '../modals/DepositRequestPdfPanel';
 import { EstateOptionsBar } from '../shared/EstateOptionsBar';
@@ -49,11 +50,13 @@ import {
   Share2,
   Eye,
   UploadCloud,
+  Receipt,
+  RefreshCw,
 } from 'lucide-react';
+import { BankReceiptsHubModal } from '../modals/BankReceiptsHubModal';
 import { useApp } from '../../context/AppContext';
 import { Head, Tag, Tile, Seg, Infos, Info, Acts, Act, Choice, Field, Tool, Sheet, IconBtn } from '../ui/kit';
 import { SupervisorPayoutPanel } from '../financials/SupervisorPayoutPanel';
-import { SpecialAdminFeesSection } from '../calendar/SpecialAdminFeesSection';
 import { Booking } from '../../types';
 import { SmartVideoPlayer } from '../video/VideoUploader';
 import { isExternalVideoLink, shareOrDownloadVideoFile } from '../../lib/mediaStorage';
@@ -123,7 +126,13 @@ export const SupervisorTab: React.FC = () => {
     confirmBookingWithReceipt,
     markCheckedOut,
     payoutSupervisorBalance,
+    refreshFromServer,
+    setActiveTab,
   } = useApp();
+
+  const [receiptsHubOpen, setReceiptsHubOpen] = useState(false);
+  const [upcomingBookingsModalOpen, setUpcomingBookingsModalOpen] = useState(false);
+  const [waitingDepositModalOpen, setWaitingDepositModalOpen] = useState(false);
 
   const hasAccess = isAdmin || (isSupervisor && canViewSupervisor);
 
@@ -163,12 +172,10 @@ export const SupervisorTab: React.FC = () => {
   const [custPhone, setCustPhone] = useState('05');
   const [custNationalId, setCustNationalId] = useState('');
   const [vehiclePlate, setVehiclePlate] = useState('');
-  const [guestsCountInput, setGuestsCountInput] = useState(() =>
-    selectedProperty.capacity ? String(selectedProperty.capacity) : ''
-  );
-  const [depositInput, setDepositInput] = useState<number>(() => selectedProperty.defaultDeposit || 250);
+  const [guestsCountInput, setGuestsCountInput] = useState('');
+  const [depositInput, setDepositInput] = useState<number>(() => selectedProperty?.defaultDeposit || 250);
   const [editDepositModalOpen, setEditDepositModalOpen] = useState(false);
-  const [tempDepositValue, setTempDepositValue] = useState<number>(() => selectedProperty.defaultDeposit || 250);
+  const [tempDepositValue, setTempDepositValue] = useState<number>(() => selectedProperty?.defaultDeposit || 250);
   const [bookingNotes, setBookingNotes] = useState('');
   const [infoModalType, setInfoModalType] = useState<'info' | 'photos' | 'location' | 'contract' | null>(null);
   const [receiptFile, setReceiptFile] = useState<{ name: string; dataUrl: string } | null>(null);
@@ -203,6 +210,16 @@ export const SupervisorTab: React.FC = () => {
   const [supPayoutError, setSupPayoutError] = useState<string | null>(null);
   const [actionToast, setActionToast] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [copiedSentMsg, setCopiedSentMsg] = useState(false);
+
+  // تنفيذ دالة قد ترفض الحجز (تعارض أيام/بيانات ناقصة) مع إظهار الرسالة بدل الانهيار
+  const runGuarded = <T,>(fn: () => T): T | null => {
+    try {
+      return fn();
+    } catch (err: any) {
+      showActionToast('error', err?.message || 'تعذر تنفيذ العملية');
+      return null;
+    }
+  };
 
   const showActionToast = (type: 'error' | 'success', text: string) => {
     setActionToast({ type, text });
@@ -241,27 +258,117 @@ export const SupervisorTab: React.FC = () => {
     () => estateAllParts.filter((p) => selectedPartKeys === null || selectedPartKeys.includes(partKey(p))),
     [estateAllParts, selectedPartKeys]
   );
-  const estatePartsLabel = isEstateSelf ? describeEstateParts(selectedParts, selectedProperty, properties) : '';
+  const estatePartsLabel = isEstateSelf && selectedProperty ? describeEstateParts(selectedParts, selectedProperty, properties) : '';
   const estateSectionName = isEstateSelf ? estatePartsLabel : undefined;
   const estatePartsExtra = isEstateSelf ? { estateParts: selectedParts } : {};
 
   // Reset active section if property changes and doesn't have the section
   useEffect(() => {
     if (activeSectionId !== 'all') {
-      const exists = selectedProperty.sections?.some((s) => s.id === activeSectionId);
+      const exists = selectedProperty?.sections?.some((s) => s.id === activeSectionId);
       if (!exists) setActiveSectionId('all');
     }
-    setDepositInput(selectedProperty.defaultDeposit || 250);
   }, [selectedPropertyId, selectedProperty, activeSectionId]);
 
+  const calendarSectionRef = useRef<HTMLElement | null>(null);
+  const shouldScrollCalendarRef = useRef(false);
+  const holdDepositLockPropRef = useRef<string | null>(null);
+  const [pendingSupHoldFocus, setPendingSupHoldFocus] = useState<{
+    propertyId: string;
+    sectionId?: string;
+    dates: string[];
+    customerName: string;
+    customerPhone: string;
+    depositAmount: number;
+    commissionRatePercent?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (holdDepositLockPropRef.current === selectedPropertyId) {
+      holdDepositLockPropRef.current = null;
+      return;
+    }
+    setDepositInput(selectedProperty?.defaultDeposit || 250);
+  }, [selectedPropertyId, selectedProperty?.defaultDeposit]);
+
+  useEffect(() => {
+    if (!pendingSupHoldFocus) return;
+    if (selectedPropertyId !== pendingSupHoldFocus.propertyId) {
+      holdDepositLockPropRef.current = pendingSupHoldFocus.propertyId;
+      setEstateCtx(null);
+      setSelectedPropertyId(pendingSupHoldFocus.propertyId);
+      return;
+    }
+
+    const targetProp = properties.find((p) => p.id === pendingSupHoldFocus.propertyId) || selectedProperty;
+    const resolvedSectionId =
+      pendingSupHoldFocus.sectionId &&
+      targetProp?.sections?.some((s) => s.id === pendingSupHoldFocus.sectionId)
+        ? pendingSupHoldFocus.sectionId
+        : 'all';
+
+    setActiveSectionId(resolvedSectionId);
+
+    const sortedDates = [...pendingSupHoldFocus.dates]
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+    const firstDate = sortedDates[0];
+    if (firstDate) {
+      const [yNum, mNum] = firstDate.split('-').map(Number);
+      if (yNum && mNum) {
+        setCurrentMonthDate(new Date(yNum, mNum - 1, 1));
+      }
+      const validFuture = sortedDates.filter((d) => d >= todayStr);
+      if (validFuture.length > 0) {
+        setSelectedDates(validFuture);
+      }
+    }
+
+    setPatternMode('custom');
+    setCustName(pendingSupHoldFocus.customerName || '');
+    setCustPhone(pendingSupHoldFocus.customerPhone || '05');
+    if (pendingSupHoldFocus.depositAmount > 0) {
+      setDepositInput(pendingSupHoldFocus.depositAmount);
+    }
+    if (pendingSupHoldFocus.commissionRatePercent && pendingSupHoldFocus.commissionRatePercent > 0) {
+      setSelectedRatePercent(pendingSupHoldFocus.commissionRatePercent);
+    }
+
+    shouldScrollCalendarRef.current = true;
+    setPendingSupHoldFocus(null);
+  }, [pendingSupHoldFocus, selectedPropertyId, properties, selectedProperty, todayStr, setSelectedPropertyId]);
+
+  useEffect(() => {
+    if (!shouldScrollCalendarRef.current) return;
+    shouldScrollCalendarRef.current = false;
+    const timer = window.setTimeout(() => {
+      calendarSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  });
+
+  const handleOpenWaitingHoldInSupervisor = (item: {
+    propertyId: string;
+    sectionId?: string;
+    dates: string[];
+    customerName: string;
+    customerPhone: string;
+    depositAmount: number;
+    commissionRatePercent?: number;
+  }) => {
+    setWaitingDepositModalOpen(false);
+    setPendingSupHoldFocus(item);
+  };
+
   const activeSection = useMemo(() => {
-    if (!selectedProperty.sections || activeSectionId === 'all') return null;
+    if (!selectedProperty?.sections || activeSectionId === 'all') return null;
     return selectedProperty.sections.find((s) => s.id === activeSectionId) || null;
   }, [selectedProperty, activeSectionId]);
 
   // Double-booking prevention: checks ALL non-cancelled bookings (regular + Supervisor + merged)
   const getDateBookingConflict = useCallback(
     (dateKey: string) => {
+      if (!selectedProperty) return { isBooked: false, booking: undefined };
       const isMerged = selectedProperty.isMergedProperty || selectedProperty.mergedConfig?.isMerged;
       const mergeType = selectedProperty.mergedConfig?.mergeType;
       const linkedIds = selectedProperty.mergedConfig?.linkedPropertyIds || selectedProperty.mergedPropertyIds || [];
@@ -340,33 +447,23 @@ export const SupervisorTab: React.FC = () => {
       const dObj = new Date(dateKey);
       const isWknd = dObj.getDay() === 4 || dObj.getDay() === 5;
 
-      const matchedBox =
-        specialAdminFeeBoxes.find(
-          (b) =>
-            (b.propertyId === selectedPropertyId || b.propertyId === 'all') &&
-            b.period === (isWknd ? 'weekend' : 'weekday')
-        ) ||
-        specialAdminFeeBoxes.find(
-          (b) => b.propertyId === selectedPropertyId || b.propertyId === 'all'
-        );
-
       let defaultOwner = 1000;
       if (isEstateSelf) {
         defaultOwner = getPartsNightPrice(selectedParts, properties, dateOverrides, dateKey);
       } else if (activeSection) {
         defaultOwner = isWknd ? activeSection.priceWeekend : activeSection.priceWeekday;
-      } else if (selectedProperty.sections && selectedProperty.sections.length >= 2) {
+      } else if (selectedProperty?.sections && selectedProperty.sections.length >= 2) {
         defaultOwner = selectedProperty.sections.reduce(
           (sum, sec) => sum + (Number(isWknd ? sec.priceWeekend : sec.priceWeekday) || 0),
           0
         );
       } else {
         defaultOwner = isWknd
-          ? selectedProperty.seasonalPricing?.weekend || selectedProperty.basePriceWeekend || 1600
-          : selectedProperty.seasonalPricing?.weekday || selectedProperty.basePriceWeekday || 1200;
+          ? selectedProperty?.seasonalPricing?.weekend || selectedProperty?.basePriceWeekend || 1600
+          : selectedProperty?.seasonalPricing?.weekday || selectedProperty?.basePriceWeekday || 1200;
       }
 
-      const defaultFee = matchedBox ? matchedBox.specialAdminFee : isWknd ? 500 : 400;
+      const defaultFee = isWknd ? 500 : 400;
 
       const ownerPrice =
         ov?.ownerPrice !== undefined ? Math.max(0, Number(ov.ownerPrice)) : defaultOwner;
@@ -382,7 +479,7 @@ export const SupervisorTab: React.FC = () => {
         hasOverride: Boolean(ov),
       };
     },
-    [supervisorDateOverrides, activeSection, selectedPropertyId, selectedProperty, specialAdminFeeBoxes, isEstateSelf, selectedParts, properties, dateOverrides]
+    [supervisorDateOverrides, activeSection, selectedPropertyId, selectedProperty, isEstateSelf, selectedParts, properties, dateOverrides]
   );
 
   // Sync pricing counters whenever selected dates / property / section change
@@ -397,6 +494,23 @@ export const SupervisorTab: React.FC = () => {
     setTotalPriceInput(pricing.ownerPrice + pricing.supervisorFee);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey, selectedPropertyId, activeSectionId]);
+
+  // قيم مكتوبة في الحقول لم تُطبَّق بعد على الأيام: يُمنع الحجز حتى لا يختلف السعر المعروض عن المحجوز
+  const pricingPending = (() => {
+    const base = getSupervisorPricingForDate(sortedSelected[0] || todayStr);
+    return ownerPriceInput !== base.ownerPrice || supervisorFeeInput !== base.supervisorFee;
+  })();
+  const blockIfPricingNotReady = (): boolean => {
+    if (pricingInvalid) {
+      showActionToast('error', 'سعر المالك أكبر من سعر المشرف، صحّح السعرين أولاً.');
+      return true;
+    }
+    if (pricingPending) {
+      showActionToast('error', 'عدّلت الأسعار ولم تضغط «تطبيق» بعد. اضغط تطبيق أولاً ثم أكمل الحجز.');
+      return true;
+    }
+    return false;
+  };
 
   // Filter out booked/past dates automatically when bookings change
   useEffect(() => {
@@ -521,30 +635,27 @@ export const SupervisorTab: React.FC = () => {
   };
 
   // Linked 3-way pricing counter handlers
+  // رسوم المشرف = سعر المشرف − سعر المالك (تُحسب تلقائياً ولا تُكتب يدوياً)
   const handleOwnerChange = (val: number) => {
     const clean = Math.max(0, Number(val) || 0);
     setOwnerPriceInput(clean);
-    setTotalPriceInput(clean + supervisorFeeInput);
-  };
-
-  const handleSupervisorFeeChange = (val: number) => {
-    const clean = Math.max(0, Number(val) || 0);
-    setSupervisorFeeInput(clean);
-    setTotalPriceInput(ownerPriceInput + clean);
+    setSupervisorFeeInput(Math.max(0, totalPriceInput - clean));
   };
 
   const handleTotalChange = (val: number) => {
     const clean = Math.max(0, Number(val) || 0);
     setTotalPriceInput(clean);
-    if (clean >= ownerPriceInput) {
-      setSupervisorFeeInput(clean - ownerPriceInput);
-    } else {
-      setOwnerPriceInput(clean);
-      setSupervisorFeeInput(0);
-    }
+    setSupervisorFeeInput(Math.max(0, clean - ownerPriceInput));
   };
 
+  // سعر المالك لا يمكن أن يتجاوز سعر المشرف
+  const pricingInvalid = totalPriceInput < ownerPriceInput;
+
   const handleApplyPricingToSelectedDates = () => {
+    if (pricingInvalid) {
+      showActionToast('error', 'سعر المالك أكبر من سعر المشرف، صحّح السعرين أولاً.');
+      return;
+    }
     const targets = sortedSelected.filter((d) => d >= todayStr && !getDateBookingConflict(d).isBooked);
     if (targets.length === 0) return;
     const labelMap: Record<SelectionPatternMode, string> = {
@@ -640,22 +751,19 @@ export const SupervisorTab: React.FC = () => {
     setRateError(null);
   };
 
-  const handleLoadFromSpecialBox = (initialOwner?: number, initialFee?: number) => {
-    const owner = Math.max(0, Number(initialOwner ?? ownerPriceInput));
-    const fee = Math.max(0, Number(initialFee ?? supervisorFeeInput));
-    setOwnerPriceInput(owner);
-    setSupervisorFeeInput(fee);
-    setTotalPriceInput(owner + fee);
-    setBookingErrorMsg(null);
-    setBookingSuccessMsg(null);
-    setBookingModalOpen(true);
-  };
-
   const handleConfirmSupervisorBooking = (e: React.FormEvent) => {
     e.preventDefault();
     setBookingErrorMsg(null);
+    if (pricingInvalid || pricingPending) {
+      setBookingErrorMsg(pricingInvalid ? 'سعر المالك أكبر من سعر المشرف، صحّح السعرين أولاً.' : 'اضغط «تطبيق» على الأسعار الجديدة قبل تأكيد الحجز.');
+      return;
+    }
     if (activeDatesForBooking.length === 0) {
       setBookingErrorMsg('يرجى تحديد يوم متاح واحد على الأقل.');
+      return;
+    }
+    if (!custName.trim()) {
+      setBookingErrorMsg('فضلاً أدخل اسم العميل قبل تأكيد الحجز.');
       return;
     }
     const sorted = [...activeDatesForBooking].sort();
@@ -675,7 +783,7 @@ export const SupervisorTab: React.FC = () => {
         sectionId: activeSectionId !== 'all' ? activeSectionId : undefined,
         sectionName: estateSectionName ?? activeSection?.name,
         ...estatePartsExtra,
-        customerName: custName.trim() || 'عميل Supervisor',
+        customerName: custName.trim(),
         customerPhone: custPhone.trim() || '0500000000',
         customerNationalId: custNationalId.trim() || undefined,
         vehiclePlate: vehiclePlate.trim() || undefined,
@@ -727,7 +835,7 @@ export const SupervisorTab: React.FC = () => {
     return d.toISOString().split('T')[0];
   }, [sortedActiveBookingDates, checkInDate]);
 
-  const insuranceAmount = selectedProperty.insuranceAmount || 500;
+  const insuranceAmount = selectedProperty?.insuranceAmount || 500;
   const remainingAmount = Math.max(0, bookingTotals.totalVisible - depositInput);
   const isPhoneValid =
     custPhone.trim() !== '' &&
@@ -776,12 +884,12 @@ export const SupervisorTab: React.FC = () => {
 
   const displaySpecSource = activeSection || selectedProperty;
   const displayPropertyName = activeSection
-    ? `${selectedProperty.name} (${activeSection.name})`
-    : selectedProperty.name;
+    ? `${selectedProperty?.name || ''} (${activeSection.name})`
+    : (selectedProperty?.name || '');
   const resolvedMapUrl =
-    selectedProperty.googleMapsUrl ||
+    selectedProperty?.googleMapsUrl ||
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-      `${selectedProperty.name} ${selectedProperty.address || selectedProperty.location}`
+      `${selectedProperty?.name || ''} ${selectedProperty?.address || selectedProperty?.location || ''}`
     )}`;
 
   // Supervisor weekday/weekend visible pricing estimate
@@ -809,17 +917,9 @@ export const SupervisorTab: React.FC = () => {
 
   // Quick WhatsApp Property Info (uses Supervisor Visible Price automatically)
   const sendQuickInfo = () => {
-    const featuresText = displaySpecSource.features?.length
-      ? `\n• المرافق والتجهيزات: ${displaySpecSource.features.join('، ')}`
-      : '';
+    const subtitleLine = displaySpecSource.subtitle ? `\n• ${displaySpecSource.subtitle}` : '';
     const msg = `مرحباً بك أخي الكريم ${custName || ''}،
-يسرنا تزويدكم بتفاصيل ومواصفات (${displayPropertyName}):
-
-🏕️ *المواصفات:*
-• ${displaySpecSource.subtitle}
-• السعة: ${displaySpecSource.capacity} فرد
-• غرف النوم: ${displaySpecSource.bedrooms} | دورات المياه: ${displaySpecSource.bathrooms}
-• المساحة: ${displaySpecSource.areaM2} م² | المسبح: ${displaySpecSource.poolType}${featuresText}
+يسرنا تزويدكم بتفاصيل (${displayPropertyName}):${subtitleLine}
 • وقت الدخول: ${selectedProperty.checkInTimeText} | وقت الخروج: ${selectedProperty.checkOutTimeText}
 • السعر المعتمد (${bookingTotals.nights} ${bookingTotals.nights === 1 ? 'ليلة' : 'ليالٍ'}): ${bookingTotals.totalVisible.toLocaleString()} ر.س
 • سعر وسط الأسبوع: ${supervisorRatesPreview.weekdayPrice} ر.س | الويكند: ${supervisorRatesPreview.weekendPrice} ر.س
@@ -829,31 +929,15 @@ export const SupervisorTab: React.FC = () => {
     openWhatsAppMessageModal(msg, 'إرسال معلومات العقار عبر واتساب');
   };
 
-  const propertyVideos = useMemo(() => {
-    const seen = new Set<string>();
-    const list: { title: string; url: string }[] = [];
-    (selectedProperty.videoItems || []).forEach((item, idx) => {
-      const cleanUrl = (item?.url || '').trim();
-      if (cleanUrl && !seen.has(cleanUrl)) {
-        seen.add(cleanUrl);
-        list.push({
-          title: item.title || `فيديو ${selectedProperty.name} ${idx + 1}`,
-          url: cleanUrl,
-        });
-      }
-    });
-    (selectedProperty.videoUrls || []).forEach((rawUrl, idx) => {
-      const cleanUrl = (rawUrl || '').trim();
-      if (cleanUrl && !seen.has(cleanUrl)) {
-        seen.add(cleanUrl);
-        list.push({
-          title: `فيديو ${selectedProperty.name} #${idx + 1}`,
-          url: cleanUrl,
-        });
-      }
-    });
-    return list;
-  }, [selectedProperty]);
+  // وسائط القسم المختار، أو دمج وسائط الوحدات/الأقسام إن كان العقار حاوياً
+  const effectiveMedia = useMemo(
+    () => (selectedProperty ? getEffectiveMedia(selectedProperty, properties, activeSectionId) : { images: [], videos: [] }),
+    [selectedProperty, properties, activeSectionId]
+  );
+  const propertyVideos = useMemo(
+    () => effectiveMedia.videos.map((v, idx) => ({ title: v.title || `فيديو ${selectedProperty?.name || ''} ${idx + 1}`, url: v.url })),
+    [effectiveMedia, selectedProperty?.name]
+  );
 
   const handleShareVideoAsFile = async (videoUrl: string, title?: string, key = 'default') => {
     if (sharingVideoKey) return;
@@ -875,22 +959,18 @@ export const SupervisorTab: React.FC = () => {
   // Quick WhatsApp Photos & Video
   const sendQuickPhotos = () => {
     const mediaLines: string[] = [];
-    if (selectedProperty.images?.length) {
-      selectedProperty.images.forEach((img, idx) => {
+    if (effectiveMedia.images.length) {
+      effectiveMedia.images.forEach((img, idx) => {
         mediaLines.push(`• 📸 صورة ${idx + 1}: ${img}`);
       });
     } else if (selectedProperty.coverImage) {
       mediaLines.push(`• 📸 الغلاف: ${selectedProperty.coverImage}`);
     }
-    if (selectedProperty.videoItems?.length) {
-      selectedProperty.videoItems.forEach((v, idx) => {
+    effectiveMedia.videos
+      .filter((v) => !v.url.startsWith('idb://'))
+      .forEach((v, idx) => {
         mediaLines.push(`• 🎥 فيديو (${v.title || idx + 1}): ${v.url}`);
       });
-    } else if (selectedProperty.videoUrls?.length) {
-      selectedProperty.videoUrls.forEach((vUrl, idx) => {
-        mediaLines.push(`• 🎥 فيديو ${idx + 1}: ${vUrl}`);
-      });
-    }
     if (selectedProperty.driveUrl) {
       mediaLines.push(`• 📁 ألبوم قوقل درايف: ${selectedProperty.driveUrl}`);
     }
@@ -920,25 +1000,16 @@ ${resolvedMapUrl}
 
   // Quick WhatsApp Full Property Data (uses Supervisor Visible Price automatically)
   const sendFullPropertyData = () => {
-    const featuresText = displaySpecSource.features?.length
-      ? `\n• المرافق: ${displaySpecSource.features.join('، ')}`
-      : '';
-    const videoLine =
-      selectedProperty.videoItems?.[0]?.url || selectedProperty.videoUrls?.[0]
-        ? `\n🎥 *جولة فيديو:* ${selectedProperty.videoItems?.[0]?.url || selectedProperty.videoUrls?.[0]}`
-        : '';
+    const firstVideo = effectiveMedia.videos.find((v) => v.url && !v.url.startsWith('idb://'));
+    const videoLine = firstVideo ? `\n🎥 *جولة فيديو:* ${firstVideo.url}` : '';
+    const subtitleBlock = displaySpecSource.subtitle ? `\n🏕️ *معلومات المكان:* ${displaySpecSource.subtitle}` : '';
+    const coverLine = selectedProperty.coverImage ? `\n\n📸 *ألبوم الصور:* ${selectedProperty.coverImage}` : '';
     const msg = `مرحباً بك أخي الكريم ${custName || ''}،
-تفاصيل (${displayPropertyName}) الكاملة:
-
-🏕️ *معلومات المكان:* ${displaySpecSource.subtitle}
-• السعة: ${displaySpecSource.capacity} فرد | غرف النوم: ${displaySpecSource.bedrooms} | دورات المياه: ${displaySpecSource.bathrooms}
-• المساحة: ${displaySpecSource.areaM2} م² | المسبح: ${displaySpecSource.poolType}${featuresText}
+تفاصيل (${displayPropertyName}) الكاملة:${subtitleBlock}
 • وقت الدخول: ${selectedProperty.checkInTimeText} | وقت الخروج: ${selectedProperty.checkOutTimeText}
 
 📍 *اللوكيشن على خرائط Google:*
-${resolvedMapUrl}
-
-📸 *ألبوم الصور:* ${selectedProperty.coverImage}${videoLine}
+${resolvedMapUrl}${coverLine}${videoLine}
 
 💰 *السعر المعتمد:* ${bookingTotals.totalVisible.toLocaleString()} ر.س (${bookingTotals.nights} ${bookingTotals.nights === 1 ? 'ليلة' : 'ليالٍ'}) | التأمين: ${insuranceAmount} ر.س
 يسعدنا تأكيد حجزكم فور تحويل العربون!`;
@@ -947,6 +1018,7 @@ ${resolvedMapUrl}
 
   // 15-Minute Deposit Request (with Supervisor visible price)
   const handleRequestDeposit = () => {
+    if (blockIfPricingNotReady()) return;
     if (!isPhoneValid) {
       showActionToast('error', 'فضلاً أدخل رقم جوال العميل بصيغة صحيحة (مثال: 0551234567)');
       return;
@@ -960,7 +1032,7 @@ ${resolvedMapUrl}
       supervisorMembers.find((m) => m.id === selectedAssigneeId) ||
       (!isAdmin && currentMarketer ? currentMarketer : null);
 
-    const { whatsappUrl, message } = requestDeposit({
+    const __guarded1 = runGuarded(() => requestDeposit({
       propertyId: selectedPropertyId,
       sectionId: activeSection?.id,
       dates: sortedActiveBookingDates,
@@ -974,7 +1046,9 @@ ${resolvedMapUrl}
       sectionName: estateSectionName ?? activeSection?.name,
       ...estatePartsExtra,
       isSupervisorBooking: true,
-    });
+    }));
+    if (!__guarded1) return;
+    const { whatsappUrl, message } = __guarded1;
 
     if (!whatsappUrl) {
       showActionToast('error', 'تعذر تعليق التواريخ، تأكد من اختيار تواريخ قادمة.');
@@ -1028,12 +1102,13 @@ ${resolvedMapUrl}
 
   const handleConfirmWithReceipt = () => {
     if (!isConfirmReady || !receiptFile) return;
+    if (blockIfPricingNotReady()) return;
 
     const assignee =
       supervisorMembers.find((m) => m.id === selectedAssigneeId) ||
       (!isAdmin && currentMarketer ? currentMarketer : null);
 
-    const { booking, whatsappContractUrl, contractText } = confirmBookingWithReceipt({
+    const __guarded2 = runGuarded(() => confirmBookingWithReceipt({
       propertyId: selectedPropertyId,
       dates: sortedActiveBookingDates,
       customerName: custName.trim(),
@@ -1058,7 +1133,9 @@ ${resolvedMapUrl}
       vehiclePlate: vehiclePlate.trim() || undefined,
       guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
       notes: `حجز Supervisor بإيصال (${selectedRatePercent}%): المالك ${bookingTotals.totalOwner} + رسوم المشرف ${bookingTotals.totalSupFee} | العمولة ${bookingTotals.commissionAmount} | الرصيد عند الخروج ${bookingTotals.supervisorCredit} ر.س`,
-    });
+    }));
+    if (!__guarded2) return;
+    const { booking, whatsappContractUrl, contractText } = __guarded2;
 
     setConfirmedContractData({
       booking,
@@ -1070,6 +1147,11 @@ ${resolvedMapUrl}
   };
 
   const handleInstantConfirmContract = () => {
+    if (blockIfPricingNotReady()) return;
+    if (!custName.trim() && !currentOverride?.waitingCustomerName) {
+      showActionToast('error', 'فضلاً أدخل اسم العميل قبل إصدار العقد');
+      return;
+    }
     if (!isPhoneValid) {
       showActionToast('error', 'فضلاً أدخل رقم جوال العميل لإرسال العقد عبر واتساب');
       return;
@@ -1079,10 +1161,10 @@ ${resolvedMapUrl}
       supervisorMembers.find((m) => m.id === selectedAssigneeId) ||
       (!isAdmin && currentMarketer ? currentMarketer : null);
 
-    const { booking, whatsappContractUrl, contractText } = confirmBookingWithReceipt({
+    const __guarded3 = runGuarded(() => confirmBookingWithReceipt({
       propertyId: selectedPropertyId,
       dates: sortedActiveBookingDates,
-      customerName: custName.trim() || currentOverride?.waitingCustomerName || 'عميل Supervisor',
+      customerName: custName.trim() || currentOverride?.waitingCustomerName || '',
       customerPhone: custPhone.trim(),
       depositPaid: currentOverride?.waitingDepositAmount || depositInput,
       totalPrice: bookingTotals.totalVisible,
@@ -1103,7 +1185,9 @@ ${resolvedMapUrl}
       vehiclePlate: vehiclePlate.trim() || undefined,
       guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
       notes: `حجز فوري Supervisor (${selectedRatePercent}%): المالك ${bookingTotals.totalOwner} + رسوم المشرف ${bookingTotals.totalSupFee} | العمولة ${bookingTotals.commissionAmount} | الرصيد عند الخروج ${bookingTotals.supervisorCredit} ر.س`,
-    });
+    }));
+    if (!__guarded3) return;
+    const { booking, whatsappContractUrl, contractText } = __guarded3;
 
     setConfirmedContractData({
       booking,
@@ -1166,6 +1250,83 @@ ${resolvedMapUrl}
     };
   }, [supervisorBookings, properties, specialAdminFeeBoxes]);
 
+  const upcomingSupervisorBookings = useMemo(() => {
+    return supervisorBookings.filter((b) => b.status !== 'cancelled' && b.checkOutDate >= todayStr && !isBookingCheckedOut(b));
+  }, [supervisorBookings, todayStr]);
+
+  const waitingDepositHolds = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        propertyId: string;
+        sectionId?: string;
+        hasWholeKey: boolean;
+        dates: string[];
+        name: string;
+        phone: string;
+        amount: number;
+        expiresAt: number;
+        commissionRatePercent?: number;
+      }
+    >();
+
+    Object.entries(dateOverrides).forEach(([k, ov]) => {
+      if (ov?.status !== 'waiting_deposit' || !ov.waitingDepositExpiresAt || ov.waitingDepositExpiresAt <= nowTimestamp) {
+        return;
+      }
+      const dateKey = k.slice(-10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return;
+      const rest = k.slice(0, -11);
+      const prop =
+        properties.find((p) => rest === p.id) ||
+        properties.find((p) => rest.startsWith(`${p.id}_`));
+      if (!prop) return;
+      const sectionId = rest.length > prop.id.length ? rest.slice(prop.id.length + 1) : undefined;
+      const groupKey = `${prop.id}|${ov.waitingCustomerPhone || ''}|${ov.waitingDepositExpiresAt}`;
+      const existing = groups.get(groupKey) || {
+        propertyId: prop.id,
+        sectionId,
+        hasWholeKey: !sectionId,
+        dates: [],
+        name: ov.waitingCustomerName || 'عميل منتظر',
+        phone: ov.waitingCustomerPhone || '',
+        amount: ov.waitingDepositAmount || 250,
+        expiresAt: ov.waitingDepositExpiresAt,
+        commissionRatePercent: ov.waitingCommissionRate,
+      };
+      if (!sectionId) existing.hasWholeKey = true;
+      if (sectionId && !existing.sectionId) existing.sectionId = sectionId;
+      if (ov.waitingCommissionRate && !existing.commissionRatePercent) {
+        existing.commissionRatePercent = ov.waitingCommissionRate;
+      }
+      if (!existing.dates.includes(dateKey)) {
+        existing.dates.push(dateKey);
+        existing.dates.sort();
+      }
+      groups.set(groupKey, existing);
+    });
+
+    return [...groups.values()]
+      .filter((g) => g.dates.length > 0)
+      .map((g) => ({
+        propertyId: g.propertyId,
+        sectionId: g.hasWholeKey ? 'all' : g.sectionId,
+        dates: g.dates,
+        name: g.name,
+        phone: g.phone,
+        amount: g.amount,
+        expiresAt: g.expiresAt,
+        commissionRatePercent: g.commissionRatePercent,
+      }))
+      .sort((a, b) => (a.dates[0] || '').localeCompare(b.dates[0] || ''));
+  }, [dateOverrides, nowTimestamp, properties]);
+
+  const waitingDepositBookings = useMemo(() => {
+    return bookings.filter((b) => b.status === 'waiting_deposit' && b.checkOutDate >= todayStr);
+  }, [bookings, todayStr]);
+
+  const totalWaitingCount = waitingDepositHolds.length + waitingDepositBookings.length;
+
   if (!hasAccess) {
     return null;
   }
@@ -1183,6 +1344,22 @@ ${resolvedMapUrl}
     { id: 'weekday', title: 'وسط الأسبوع', sub: 'عدا الخميس والجمعة' },
     { id: 'weekend', title: 'الويكند', sub: 'خميس – جمعة' },
   ];
+
+  if (!selectedProperty) {
+    return (
+      <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-3 space-y-4" dir="rtl">
+        <section className="lux-card p-5 text-center space-y-3">
+          <p className="text-[16px] font-extrabold">لا توجد عقارات مضافة بعد</p>
+          <p className="kt-note">أضف العقارات والوحدات أولاً لعرض صفحة Supervisor.</p>
+          <Act
+            tone="ink"
+            label={isAdmin ? 'الانتقال إلى العقار والوحدات' : 'العودة للرئيسية'}
+            onClick={() => setActiveTab(isAdmin ? 'properties' : 'dashboard')}
+          />
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-2 space-y-4" dir="rtl">
@@ -1218,6 +1395,36 @@ ${resolvedMapUrl}
           </Infos>
         </div>
       </section>
+
+      {/* أزرار الإجراءات العلوية */}
+      <Acts cols={3}>
+        <Act
+          stack
+          tone="jade"
+          icon={CalendarDays}
+          label={`حجوزاتي القادمة (${upcomingSupervisorBookings.length})`}
+          title="عرض الحجوزات المؤكدة القادمة"
+          onClick={() => setUpcomingBookingsModalOpen(true)}
+        />
+        <Act
+          stack
+          tone="sand"
+          icon={Clock}
+          label={`انتظار العربون (${totalWaitingCount})`}
+          title="طلبات العربون المعلّقة وتحت انتظار الدفع"
+          onClick={() => setWaitingDepositModalOpen(true)}
+        />
+        <Act
+          stack
+          tone="line"
+          icon={RefreshCw}
+          label="تحديث"
+          onClick={async () => {
+            await refreshFromServer();
+            showActionToast('success', 'تم تحديث البيانات الحية بنجاح');
+          }}
+        />
+      </Acts>
 
       {/* 2. اختيار العقار والقسم */}
       <PropertySelect
@@ -1382,7 +1589,7 @@ ${resolvedMapUrl}
       </section>
 
       {/* 5. التقويم */}
-      <section className="lux-card p-4 space-y-4">
+      <section ref={calendarSectionRef} className="lux-card p-4 space-y-4">
         <Head
           title="التقويم"
           icon={CalendarDays}
@@ -1585,29 +1792,8 @@ ${resolvedMapUrl}
         </div>
 
         <div className="kt-sub">
-          <span className="kt-sub-t">المالك + الرسوم = سعر المشرف</span>
+          <span className="kt-sub-t">سعر المشرف − سعر المالك = رسوم المشرف</span>
           <div className="kt-f3">
-            <Field label="سعر المالك">
-              <input
-                type="number"
-                min="0"
-                inputMode="numeric"
-                value={ownerPriceInput}
-                onChange={(e) => handleOwnerChange(Number(e.target.value))}
-                className="kt-input kt-num"
-              />
-            </Field>
-            <Field label="الرسوم">
-              <input
-                type="number"
-                min="0"
-                inputMode="numeric"
-                value={supervisorFeeInput}
-                onChange={(e) => handleSupervisorFeeChange(Number(e.target.value))}
-                className="kt-input kt-num"
-                style={{ color: '#B8435E' }}
-              />
-            </Field>
             <Field label="سعر المشرف">
               <input
                 type="number"
@@ -1619,30 +1805,49 @@ ${resolvedMapUrl}
                 style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }}
               />
             </Field>
+            <Field label="سعر المالك">
+              <input
+                type="number"
+                min="0"
+                inputMode="numeric"
+                value={ownerPriceInput}
+                onChange={(e) => handleOwnerChange(Number(e.target.value))}
+                className="kt-input kt-num"
+              />
+            </Field>
+            <Field label="رسوم المشرف">
+              <input
+                type="number"
+                readOnly
+                tabIndex={-1}
+                value={supervisorFeeInput}
+                className="kt-input kt-num"
+                style={{ color: '#B8435E', background: '#FBE9ED' }}
+              />
+            </Field>
           </div>
           <p className="kt-note text-center">
             <span dir="ltr" className="font-mono">
-              {ownerPriceInput} + {supervisorFeeInput} = {ownerPriceInput + supervisorFeeInput}{' '}
+              {totalPriceInput} − {ownerPriceInput} = {supervisorFeeInput}{' '}
               <span dir="rtl" className="font-sans">ر.س</span>
             </span>
           </p>
-          <Acts cols={3}>
-            {[-50, 50, 100].map((delta) => (
-              <Act
-                key={delta}
-                tone="soft"
-                label={delta > 0 ? `‎+${delta}` : `‎−${Math.abs(delta)}`}
-                title={`تغيير الرسوم ${delta > 0 ? 'بزيادة' : 'بنقص'} ${Math.abs(delta)}`}
-                onClick={() => handleSupervisorFeeChange(supervisorFeeInput + delta)}
-              />
-            ))}
-          </Acts>
+          {pricingInvalid && (
+            <p className="kt-note text-center" style={{ color: '#B8435E', fontWeight: 700 }}>
+              سعر المالك أكبر من سعر المشرف، صحّح السعرين.
+            </p>
+          )}
+          {!pricingInvalid && pricingPending && (
+            <p className="kt-note text-center" style={{ color: '#B8435E', fontWeight: 700 }}>
+              عدّلت الأسعار ولم تُطبَّق بعد، اضغط «تطبيق» قبل الحجز.
+            </p>
+          )}
           <Act
             tone="gold"
             icon={Check}
             label={`تطبيق على ${selectedDates.length} يوم`}
             title="تطبيق السعر والرسوم على الأيام المحددة"
-            disabled={selectedDates.length === 0}
+            disabled={selectedDates.length === 0 || pricingInvalid}
             onClick={handleApplyPricingToSelectedDates}
           />
           {appliedOverridesToast && (
@@ -1663,7 +1868,7 @@ ${resolvedMapUrl}
         <div className="kt-g2">
           {allRateOptions.map((rate) => {
             const isBuiltIn = rate === 5 || rate === 7;
-            const title = rate === 5 ? 'حجز جزئي 5%' : rate === 7 ? 'حجز جزئي 7%' : `نسبة مخصصة ${rate}%`;
+            const title = rate === 5 ? 'حجز جزئي 5%' : rate === 7 ? 'حجز كلي 7%' : `نسبة مخصصة ${rate}%`;
             return (
               <div key={rate} className="kt-opt-x">
                 <Choice
@@ -1912,9 +2117,6 @@ ${resolvedMapUrl}
         />
       </section>
 
-      {/* 8. رسوم Supervisor الخاصة */}
-      <SpecialAdminFeesSection onOpenSpecialBookingModal={handleLoadFromSpecialBox} />
-
       {/* 9أ. طلب صرف المستحقات (للمشرف) */}
       {!isAdmin && <SupervisorPayoutPanel />}
 
@@ -2027,6 +2229,160 @@ ${resolvedMapUrl}
       </section>
 
       <BookingReceiptsModal booking={receiptsModalBooking} onClose={() => setReceiptsModalBooking(null)} />
+      <BankReceiptsHubModal isOpen={receiptsHubOpen} onClose={() => setReceiptsHubOpen(false)} />
+
+      {upcomingBookingsModalOpen && (
+        <Sheet
+          title="حجوزاتي القادمة المؤكدة"
+          icon={CalendarDays}
+          tone="jade"
+          onClose={() => setUpcomingBookingsModalOpen(false)}
+        >
+          {upcomingSupervisorBookings.length === 0 ? (
+            <div className="kt-bk items-center text-center py-6">
+              <CalendarDays className="w-7 h-7 text-emerald-600" aria-hidden="true" />
+              <p className="kt-row-n" style={{ whiteSpace: 'normal' }}>
+                لا توجد حجوزات قادمة مؤكدة حالياً (الحجوزات المنتهية تظهر في الأمور المالية والمحفظة أدناه)
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {upcomingSupervisorBookings.map((b) => (
+                <div key={b.id} className="kt-bk">
+                  <div className="kt-bk-h">
+                    <Tag tone="amy" mono>{b.bookingNumber}</Tag>
+                    <span className="kt-row-n">{b.customerName}</span>
+                    <Tag tone="jade">مؤكد قادم</Tag>
+                  </div>
+                  <Infos cols={2}>
+                    <Info label="العقار" value={b.propertyName} />
+                    <Info ltr label="التاريخ" value={`${b.checkInDate} إلى ${b.checkOutDate}`} />
+                    <Info label="الإجمالي" value={money(Number(b.totalPrice))} />
+                    <Info label="العربون" value={money(Number(b.depositPaid))} />
+                  </Infos>
+                  <Acts cols={2}>
+                    <Act tone="ink" icon={FileText} label="العقد PDF" onClick={() => { setUpcomingBookingsModalOpen(false); setViewCardContractBooking(b); }} />
+                    <Act tone="soft" icon={Eye} label="الإيصالات" onClick={() => { setUpcomingBookingsModalOpen(false); setReceiptsModalBooking(b); }} />
+                  </Acts>
+                </div>
+              ))}
+            </div>
+          )}
+        </Sheet>
+      )}
+
+      {waitingDepositModalOpen && (
+        <Sheet
+          title="الحجوزات بانتظار دفع العربون"
+          icon={Clock}
+          tone="sand"
+          onClose={() => setWaitingDepositModalOpen(false)}
+        >
+          {totalWaitingCount === 0 ? (
+            <div className="kt-bk items-center text-center py-6">
+              <Clock className="w-7 h-7 text-amber-600" aria-hidden="true" />
+              <p className="kt-row-n" style={{ whiteSpace: 'normal' }}>
+                لا توجد طلبات عربون معلّقة حالياً
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {waitingDepositHolds.map((h, idx) => {
+                const prop = properties.find((p) => p.id === h.propertyId);
+                const left = Math.max(0, Math.floor((h.expiresAt - nowTimestamp) / 1000));
+                const mm = String(Math.floor(left / 60)).padStart(2, '0');
+                const ss = String(left % 60).padStart(2, '0');
+                return (
+                  <div key={`wdh-${idx}`} className="kt-bk">
+                    <div className="kt-bk-h">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenWaitingHoldInSupervisor({
+                            propertyId: h.propertyId,
+                            sectionId: h.sectionId,
+                            dates: h.dates,
+                            customerName: h.name,
+                            customerPhone: h.phone,
+                            depositAmount: h.amount,
+                            commissionRatePercent: h.commissionRatePercent,
+                          })
+                        }
+                        title="الانتقال إلى اليوم والعقار المحدد في التقويم"
+                        className="kt-row-t text-right rounded-xl border border-amber-300/90 bg-amber-50/90 hover:bg-amber-100 active:scale-[0.98] px-3 py-1.5 transition cursor-pointer shadow-xs"
+                      >
+                        <span className="kt-row-n text-amber-950 flex items-center gap-1.5">
+                          <span>{h.name}</span>
+                          <ChevronLeft className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                        </span>
+                        {h.phone && (
+                          <span className="kt-row-s text-amber-900/80"><bdi dir="ltr">{h.phone}</bdi></span>
+                        )}
+                      </button>
+                      <Tag tone="sand">
+                        <bdi dir="ltr">مهلة {mm}:{ss}</bdi>
+                      </Tag>
+                    </div>
+                    <Infos cols={2}>
+                      <Info label="العقار" value={prop?.name || h.propertyId} />
+                      <Info ltr label="العربون المطلوب" value={`${money(h.amount)}`} />
+                      <Info ltr label="التاريخ" value={h.dates.join(', ')} />
+                    </Infos>
+                  </div>
+                );
+              })}
+              {waitingDepositBookings.map((b) => {
+                const nightsDates: string[] = [];
+                const cur = new Date(`${b.checkInDate}T00:00:00Z`);
+                const end = new Date(`${b.checkOutDate}T00:00:00Z`);
+                while (cur < end && nightsDates.length < 31) {
+                  nightsDates.push(cur.toISOString().split('T')[0]);
+                  cur.setUTCDate(cur.getUTCDate() + 1);
+                }
+                if (nightsDates.length === 0 && b.checkInDate) nightsDates.push(b.checkInDate);
+                return (
+                  <div key={`wdb-${b.id}`} className="kt-bk">
+                    <div className="kt-bk-h">
+                      <Tag tone="amy" mono>{b.bookingNumber}</Tag>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenWaitingHoldInSupervisor({
+                            propertyId: b.propertyId,
+                            sectionId: b.sectionId,
+                            dates: nightsDates,
+                            customerName: b.customerName,
+                            customerPhone: b.customerPhone,
+                            depositAmount: Number(b.depositPaid || 0),
+                            commissionRatePercent: b.commissionRatePercent,
+                          })
+                        }
+                        title="الانتقال إلى اليوم والعقار المحدد في التقويم"
+                        className="kt-row-t text-right rounded-xl border border-amber-300/90 bg-amber-50/90 hover:bg-amber-100 active:scale-[0.98] px-3 py-1.5 transition cursor-pointer shadow-xs"
+                      >
+                        <span className="kt-row-n text-amber-950 flex items-center gap-1.5">
+                          <span>{b.customerName}</span>
+                          <ChevronLeft className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                        </span>
+                        {b.customerPhone && (
+                          <span className="kt-row-s text-amber-900/80"><bdi dir="ltr">{b.customerPhone}</bdi></span>
+                        )}
+                      </button>
+                      <Tag tone="sand">بانتظار العربون</Tag>
+                    </div>
+                    <Infos cols={2}>
+                      <Info label="العقار" value={b.propertyName} />
+                      <Info ltr label="التاريخ" value={`${b.checkInDate} إلى ${b.checkOutDate}`} />
+                      <Info ltr label="المبلغ" value={money(Number(b.totalPrice))} />
+                    </Infos>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Sheet>
+      )}
+      <BankReceiptsHubModal isOpen={receiptsHubOpen} onClose={() => setReceiptsHubOpen(false)} />
 
       {supPayoutModalOpen && (
         <Sheet
@@ -2292,29 +2648,23 @@ ${resolvedMapUrl}
             <>
               {displaySpecSource.subtitle && <p className="kt-note">{displaySpecSource.subtitle}</p>}
               <Infos cols={2}>
-                <Info label="السعة" value={`${displaySpecSource.capacity} فرد`} />
-                <Info label="غرف النوم" value={displaySpecSource.bedrooms} />
-                <Info label="دورات المياه" value={displaySpecSource.bathrooms} />
-                <Info label="المساحة" value={`${displaySpecSource.areaM2} م²`} />
-                <Info wide label="المسبح" value={displaySpecSource.poolType} />
                 <Info label="وقت الدخول" value={selectedProperty.checkInTimeText} />
                 <Info label="وقت الخروج" value={selectedProperty.checkOutTimeText} />
                 <Info label="التأمين المسترد" value={money(insuranceAmount)} />
                 <Info hi label={`السعر (${bookingTotals.nights} ${nightsWord})`} value={money(bookingTotals.totalVisible)} />
               </Infos>
-              {displaySpecSource.features && displaySpecSource.features.length > 0 && (
-                <div className="kt-bk">
-                  <span className="kt-sub-t">المرافق والمميزات</span>
-                  <p className="text-[14px] leading-7 text-[#5E5575]">{displaySpecSource.features.join(' · ')}</p>
-                </div>
-              )}
             </>
           )}
 
           {infoModalType === 'photos' && (
             <>
               <div className="kt-photos">
-                {(selectedProperty.images?.length ? selectedProperty.images : [selectedProperty.coverImage]).map((img, idx) => (
+                {(selectedProperty.images?.length
+                  ? selectedProperty.images
+                  : selectedProperty.coverImage
+                  ? [selectedProperty.coverImage]
+                  : []
+                ).map((img, idx) => (
                   <div key={idx} className="kt-photo" style={{ cursor: 'default' }}>
                     <img src={img} alt={selectedProperty.name} referrerPolicy="no-referrer" />
                   </div>
@@ -2381,7 +2731,7 @@ ${resolvedMapUrl}
             guestsCount:
               guestsCountInput.trim() && Number(guestsCountInput) > 0
                 ? Number(guestsCountInput)
-                : selectedProperty.capacity,
+                : 0,
             checkInDate,
             checkOutDate,
             nightsCount: bookingTotals.nights,

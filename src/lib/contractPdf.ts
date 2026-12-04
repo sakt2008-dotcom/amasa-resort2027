@@ -37,6 +37,10 @@ export interface OfficialContractData {
     included: boolean;
     text: string;
   };
+  coordinatorBanner?: {
+    included: boolean;
+    text: string;
+  };
   contractTerms: string[];
   wifiDisplay: string;
   guardName: string;
@@ -89,8 +93,10 @@ export function buildOfficialContractData(params: {
   property?: Property;
   guards?: Guard[];
   marketers?: Marketer[];
+  /** كل العقارات: لدمج شروط وحدات المجموعة عند حجزها كاملة */
+  allProperties?: Property[];
 }): OfficialContractData {
-  const { booking, property, guards = [], marketers = [] } = params;
+  const { booking, property, guards = [], marketers = [], allProperties } = params;
 
   const basePropName = (property?.name || booking.propertyName || 'AMASA RESORT').trim();
   const sectionName = booking.sectionName?.trim() || undefined;
@@ -146,28 +152,43 @@ export function buildOfficialContractData(params: {
         show: true,
         included: true,
         text:
-          property?.breakfastNote ||
+          (property?.breakfastNote ||
           (booking.breakfastOption
             ? `${booking.breakfastOption} — يحضره الحارس في الموعد المتفق عليه.`
-            : 'الإفطار مشمول ضمن باقة الإقامة المعتمدة.'),
+            : 'الإفطار مشمول ضمن باقة الإقامة المعتمدة.')) +
+          (property?.breakfastTimeText ? ` وقت تقديم الإفطار: ${property.breakfastTimeText}.` : ''),
       };
     }
-    if (property?.breakfastPricing?.enabled) {
-      return {
-        show: true,
-        included: true,
-        text:
-          property.breakfastNote ||
-          'خدمة الإفطار متاحة وفق الباقة المختارة في نظام الحجز.',
-      };
-    }
-    return { show: false, included: false, text: '' };
+    const sectionBf = (property?.sections || []).find((s) => s.id === booking.sectionId)?.hasBreakfast;
+    const unitHasBf = Boolean(sectionBf ?? property?.hasBreakfast);
+    return {
+      show: true,
+      included: false,
+      text: unitHasBf
+        ? 'الحجز بدون إفطار (الإفطار متاح لهذه الوحدة كخدمة إضافية بسعر).'
+        : 'لا يوجد إفطار في هذه الوحدة.',
+    };
+  })();
+
+  const coordinatorBanner = (() => {
+    const selected = coordinatorPrice > 0 || Boolean(booking.coordinatorName);
+    const sectionCo = (property?.sections || []).find((s) => s.id === booking.sectionId)?.hasCoordinatorServices;
+    const unitHasCo = Boolean(sectionCo ?? property?.hasCoordinatorServices);
+    return {
+      included: selected,
+      text: selected
+        ? 'خدمة التنسيق مشمولة' + (booking.coordinatorService ? ' — ' + booking.coordinatorService : '') + (booking.coordinatorName ? ' (' + booking.coordinatorName + ')' : '') + '.'
+        : unitHasCo
+        ? 'الحجز بدون طلب تنسيق (الخدمة متاحة لهذه الوحدة عند الطلب).'
+        : 'لا توجد خدمة تنسيق في هذه الوحدة.',
+    };
   })();
 
   const { terms: contractTerms } = resolveContractTemplateAndTerms({
     property,
     sectionId: booking.sectionId,
     sectionName: booking.sectionName,
+    allProperties,
   });
 
   const wifiParts = [property?.wifiName?.trim(), property?.wifiPassword?.trim()].filter(Boolean);
@@ -195,7 +216,7 @@ export function buildOfficialContractData(params: {
   const marketerLabel =
     booking.marketerName || matchedMarketer?.name || (booking.isAdminBooking ? 'الإدارة المباشرة' : undefined);
 
-  const guestsCount = Number(booking.guestsCount || property?.capacity || 0);
+  const guestsCount = Number(booking.guestsCount || 0);
 
   return {
     bookingNumber: booking.bookingNumber || 'مسودة عقد',
@@ -228,6 +249,7 @@ export function buildOfficialContractData(params: {
     coordinatorService: booking.coordinatorService,
     coordinatorPrice,
     breakfastBanner,
+    coordinatorBanner,
     contractTerms,
     wifiDisplay,
     guardName,

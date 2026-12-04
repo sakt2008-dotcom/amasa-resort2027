@@ -82,11 +82,7 @@ export const PostDepositModal: React.FC<PostDepositModalProps> = ({
     setNationalIdInput(liveBooking.customerNationalId || '');
     setVehiclePlateInput(liveBooking.vehiclePlate || '');
     setGuestsCountInput(
-      liveBooking.guestsCount
-        ? String(liveBooking.guestsCount)
-        : resolvedProperty?.capacity
-        ? String(resolvedProperty.capacity)
-        : ''
+      liveBooking.guestsCount ? String(liveBooking.guestsCount) : ''
     );
     const defaultCoordPhone =
       liveBooking.coordinatorPhone ||

@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Award, AlertTriangle, Building, BarChart3, PieChart as PieChartIcon } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { isBookingCheckedOut } from '../../lib/financials';
+import { isLinkedEstate } from '../../lib/propertyUtils';
 import { Head, Seg, Infos, Info, Tag, Tile, Field } from '../ui/kit';
 import { fmtN } from '../../lib/format';
 
@@ -31,13 +32,28 @@ export const ComparativeAnalyticsSection: React.FC<ComparativeAnalyticsSectionPr
     });
   }, [bookings, fromDate, toDate]);
 
+  // ربط الحجز بعقار حالي: بالمعرّف أولاً، ثم بالاسم (حجوزات قديمة مسجّلة على نسخة محذوفة من نفس العقار)
+  const resolvePropertyId = useMemo(() => {
+    const ids = new Set(properties.map((p) => p.id));
+    const norm = (v?: string) => (v || '').replace(/\s+/g, ' ').trim();
+    return (b: { propertyId: string; propertyName?: string }): string | null => {
+      if (ids.has(b.propertyId)) return b.propertyId;
+      const n = norm(b.propertyName);
+      if (!n) return null;
+      const exact = properties.find((p) => norm(p.name) === n);
+      if (exact) return exact.id;
+      const prefix = properties.filter((p) => norm(p.name).startsWith(n + ' ') || norm(p.name).startsWith(n + '('));
+      return prefix.length === 1 ? prefix[0].id : null;
+    };
+  }, [properties]);
+
   const totalBookingsCount = filteredBookings.length;
   const totalRevenue = filteredBookings.reduce((sum, b) => sum + (b.totalPrice || 0), 0);
 
   // Calculate stats per property
   const propertyStats = useMemo(() => {
     const list = properties.map((prop, idx) => {
-      const propBookings = filteredBookings.filter((b) => b.propertyId === prop.id);
+      const propBookings = filteredBookings.filter((b) => resolvePropertyId(b) === prop.id);
       const bookingsCount = propBookings.length;
       const nightsCount = propBookings.reduce((sum, b) => sum + (b.nightsCount || 1), 0);
       const revenue = propBookings.reduce((sum, b) => sum + (b.totalPrice || 0), 0);
@@ -69,7 +85,19 @@ export const ComparativeAnalyticsSection: React.FC<ComparativeAnalyticsSectionPr
 
     // Sort descending by bookings count
     return [...list].sort((a, b) => b.bookingsCount - a.bookingsCount);
-  }, [properties, filteredBookings, totalBookingsCount, totalRevenue]);
+  }, [properties, filteredBookings, totalBookingsCount, totalRevenue, resolvePropertyId]);
+
+  // حجوزات لا تتبع أي عقار حالي (مثلاً عقار محذوف) — تُعرض صراحةً كي يتطابق الإجمالي مع مجموع الصفوف
+  const orphanStat = useMemo(() => {
+    const list = filteredBookings.filter((b) => resolvePropertyId(b) === null);
+    const names = Array.from(new Set(list.map((b) => b.propertyName).filter(Boolean)));
+    return {
+      bookingsCount: list.length,
+      nightsCount: list.reduce((sum, b) => sum + (b.nightsCount || 1), 0),
+      revenue: list.reduce((sum, b) => sum + (b.totalPrice || 0), 0),
+      names,
+    };
+  }, [filteredBookings, resolvePropertyId]);
 
   // Identify most and least booked
   const mostBooked = propertyStats[0] || null;
@@ -229,7 +257,7 @@ export const ComparativeAnalyticsSection: React.FC<ComparativeAnalyticsSectionPr
       {/* 4. الترتيب والمقارنة الكاملة */}
       <section className="lux-card p-4 space-y-3.5">
         <Head title="ترتيب العقارات" icon={Building} count={propertyStats.length} />
-        <p className="kt-note">مرتبة تنازلياً حسب عدد الحجوزات.</p>
+        <p className="kt-note">مرتبة تنازلياً حسب عدد الحجوزات. العقار المدمج (مثل حمران) يُحتسب بحجوزاته الكاملة فقط، وحجز أي وحدة منفردة يُحتسب على الوحدة وحدها، فلا يتكرر أي حجز ولا إيراد.</p>
         {propertyStats.map((item, idx) => {
           const topBookingsCount = propertyStats[0]?.bookingsCount ?? 0;
           const isTiedTop = item.bookingsCount === topBookingsCount;
@@ -243,6 +271,7 @@ export const ComparativeAnalyticsSection: React.FC<ComparativeAnalyticsSectionPr
               </Tag>
               <span className="kt-row-t">
                 <span className="kt-row-n">{item.property.name}</span>
+                {isLinkedEstate(item.property) && <span className="kt-row-s">عقار مدمج · الحجز الكامل لوحدتيه</span>}
               </span>
               <Tag tone={isTiedTop ? 'jade' : needsSupport ? 'garn' : 'gray'}>
                 {isTiedTop ? (propertyStats.length > 1 && idx > 0 ? 'متساوٍ' : 'ممتاز') : needsSupport ? 'يحتاج دعم' : 'جيد جداً'}
@@ -257,6 +286,23 @@ export const ComparativeAnalyticsSection: React.FC<ComparativeAnalyticsSectionPr
           </div>
           );
         })}
+        {orphanStat.bookingsCount > 0 && (
+          <div className="kt-bk">
+            <div className="kt-bk-h">
+              <Tag tone="garn">تنبيه</Tag>
+              <span className="kt-row-t">
+                <span className="kt-row-n">حجوزات عقار غير موجود حالياً</span>
+                <span className="kt-row-s">{orphanStat.names.length ? orphanStat.names.join(' · ') : 'عقار محذوف أو مدموج'}</span>
+              </span>
+            </div>
+            <Infos cols={2}>
+              <Info label="الحجوزات" value={`${fmtN(orphanStat.bookingsCount)} (${fmtN(totalBookingsCount > 0 ? Math.round((orphanStat.bookingsCount / totalBookingsCount) * 100) : 0)}%)`} />
+              <Info label="الليالي" value={fmtN(orphanStat.nightsCount)} />
+              <Info label="الإيرادات" value={`${fmtN(orphanStat.revenue)} ر.س`} />
+              <Info label="نسبة الإيراد" value={`${fmtN(totalRevenue > 0 ? Math.round((orphanStat.revenue / totalRevenue) * 100) : 0)}%`} />
+            </Infos>
+          </div>
+        )}
       </section>
     </div>
   );

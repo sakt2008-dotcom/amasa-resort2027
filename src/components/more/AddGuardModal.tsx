@@ -186,7 +186,7 @@ export const AddGuardModal: React.FC<AddGuardModalProps> = ({
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="مثال: أبو راشد"
+              placeholder="أدخل اسم الحارس"
               className="kt-input"
               required
             />

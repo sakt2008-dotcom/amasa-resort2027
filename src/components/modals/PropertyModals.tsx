@@ -5,6 +5,7 @@ import { DriveEmbed } from '../drive/DriveEmbed';
 import { compressImageFile, isExternalVideoLink, shareOrDownloadVideoFile, uploadPhotoFile } from '../../lib/mediaStorage';
 import { useApp } from '../../context/AppContext';
 import { OfficialContractDocument } from '../contracts/OfficialContractDocument';
+import { CopyIbanButton } from '../properties/BankQrField';
 import { sendOrDownloadContractPdf, SendContractPdfResult } from '../../lib/contractPdf';
 import {
   addDaysToDateKey,
@@ -104,7 +105,7 @@ export const PropertyModals: React.FC<PropertyModalsProps> = ({ type, onClose })
     depositPaid: selectedProperty.defaultDeposit,
     remainingAmount: Math.max(0, effectiveWeekdayPrice - (selectedProperty.defaultDeposit || 0)),
     insuranceAmount: selectedProperty.insuranceAmount,
-    guestsCount: selectedProperty.capacity,
+    guestsCount: 0,
   };
 
   const handlePropertyContractPdf = async (mode: 'download' | 'whatsapp') => {
@@ -275,9 +276,10 @@ export const PropertyModals: React.FC<PropertyModalsProps> = ({ type, onClose })
 
               <div className="p-3 bg-purple-50 rounded-2xl border border-purple-200 space-y-1">
                 <span className="font-bold text-purple-950 block">بيانات الحساب البنكي:</span>
-                <p>• البنك: <strong>{selectedProperty.bankName}</strong></p>
-                <p>• المستفيد: <strong>{selectedProperty.accountHolder}</strong></p>
-                <p className="font-mono text-purple-900 text-[11px]">• الآيبان: {selectedProperty.iban}</p>
+                <p>• البنك: <strong>{selectedProperty.bankName || '—'}</strong></p>
+                <p>• المستفيد: <strong>{selectedProperty.accountHolder || '—'}</strong></p>
+                <p className="font-mono text-purple-900 text-[11px]">• الآيبان: {selectedProperty.iban || '—'}</p>
+                <CopyIbanButton iban={selectedProperty.iban} />
               </div>
 
               {/* Google Drive Embed */}
@@ -294,36 +296,6 @@ export const PropertyModals: React.FC<PropertyModalsProps> = ({ type, onClose })
                 {selectedProperty.driveUrl && <DriveEmbed folderUrl={selectedProperty.driveUrl} />}
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 p-3 rounded-2xl text-center">
-                <div>
-                  <span className="text-[10px] text-slate-500 block">السعة</span>
-                  <span className="font-bold text-purple-950 font-mono text-sm">{selectedProperty.capacity} فرد</span>
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 block">غرف النوم</span>
-                  <span className="font-bold text-purple-950 font-mono text-sm">{selectedProperty.bedrooms}</span>
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 block">دورات المياه</span>
-                  <span className="font-bold text-purple-950 font-mono text-sm">{selectedProperty.bathrooms}</span>
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 block">المساحة</span>
-                  <span className="font-bold text-purple-950 font-mono text-sm">{selectedProperty.areaM2} م²</span>
-                </div>
-              </div>
-
-              <div>
-                <span className="font-bold text-slate-900 block mb-2">المرافق والتجهيزات:</span>
-                <div className="space-y-1.5">
-                  {(selectedProperty.features || []).map((feat: string, idx: number) => (
-                    <div key={idx} className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 text-slate-700">
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>{feat}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
             </div>
           )}
 

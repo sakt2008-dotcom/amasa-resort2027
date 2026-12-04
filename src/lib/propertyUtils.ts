@@ -6,12 +6,7 @@ export const DEFAULT_PROPERTY_COVER_IMAGE =
 export const DEFAULT_PROPERTY_SECONDARY_IMAGE =
   'https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=800&q=80';
 
-export const DEFAULT_PROPERTY_FEATURES: string[] = [
-  'مجلس ضيافة ملكي فخم مجهز بالكامل',
-  'مسبح خاص مع جلسات خارجية ومسطحات خضراء',
-  'ركن شواء ومطبخ مجهز بكافة الاحتياجات',
-  'أجواء استجمام هادئة وخصوصية تامة للعائلة',
-];
+export const DEFAULT_PROPERTY_FEATURES: string[] = [];
 
 export const DEFAULT_PROPERTY_CONTRACT_TERMS: string[] = [
   'يلتزم المستأجر بالمحافظة على كافة مرافق الشاليه ومحتوياته وتسليمه في موعد الخروج المحدد.',
@@ -67,8 +62,8 @@ export function normalizePropertySection(
   const cleanCover =
     extractImageUrl(raw.coverImage) ||
     extractImageUrl(parentFallback?.coverImage) ||
-    DEFAULT_PROPERTY_COVER_IMAGE;
-  const cleanImages = normalizeImagesList(raw.images, [cleanCover]);
+    '';
+  const cleanImages = normalizeImagesList(raw.images, cleanCover ? [cleanCover] : []);
   const cleanFeatures = Array.isArray(raw.features)
     ? raw.features.map((f) => String(f ?? '').trim()).filter(Boolean)
     : [];
@@ -94,11 +89,11 @@ export function normalizePropertySection(
     subtitle: String(raw.subtitle ?? '').trim(),
     priceWeekday: weekday,
     priceWeekend: weekend,
-    capacity: Number(raw.capacity ?? parentFallback?.capacity ?? 15) || 15,
-    bedrooms: Number(raw.bedrooms ?? parentFallback?.bedrooms ?? 1) || 1,
-    bathrooms: Number(raw.bathrooms ?? parentFallback?.bathrooms ?? 1) || 1,
-    areaM2: Number(raw.areaM2 ?? parentFallback?.areaM2 ?? 250) || 250,
-    poolType: String(raw.poolType ?? parentFallback?.poolType ?? 'مسبح خاص'),
+    ...(raw.capacity !== undefined ? { capacity: Number(raw.capacity) || 0 } : {}),
+    ...(raw.bedrooms !== undefined ? { bedrooms: Number(raw.bedrooms) || 0 } : {}),
+    ...(raw.bathrooms !== undefined ? { bathrooms: Number(raw.bathrooms) || 0 } : {}),
+    ...(raw.areaM2 !== undefined ? { areaM2: Number(raw.areaM2) || 0 } : {}),
+    ...(raw.poolType !== undefined ? { poolType: String(raw.poolType) } : {}),
     features: cleanFeatures,
     images: cleanImages,
     coverImage: cleanCover,
@@ -109,9 +104,9 @@ export function normalizePropertySection(
     hasCoordinatorServices: raw.hasCoordinatorServices,
     contractTemplate: raw.contractTemplate,
     contractTerms: cleanTerms,
-    ...(raw.iban !== undefined ? { iban: String(raw.iban) } : {}),
-    ...(raw.bankName ? { bankName: String(raw.bankName) } : {}),
-    ...(raw.accountHolder ? { accountHolder: String(raw.accountHolder) } : {}),
+    ...(raw.iban !== undefined ? { iban: String(raw.iban).trim() } : {}),
+    ...(raw.bankName !== undefined ? { bankName: String(raw.bankName).trim() } : {}),
+    ...(raw.accountHolder !== undefined ? { accountHolder: String(raw.accountHolder).trim() } : {}),
     ...(raw.bankQrImage ? { bankQrImage: String(raw.bankQrImage) } : {}),
   };
 }
@@ -184,11 +179,11 @@ export function normalizeProperty(
   const cleanCover =
     extractImageUrl(raw?.coverImage) ||
     extractImageUrl(fallback?.coverImage) ||
-    DEFAULT_PROPERTY_COVER_IMAGE;
+    '';
 
   const cleanImages = normalizeImagesList(raw?.images, [
-    cleanCover,
-    ...(Array.isArray(fallback?.images) ? fallback!.images : [DEFAULT_PROPERTY_SECONDARY_IMAGE]),
+    ...(cleanCover ? [cleanCover] : []),
+    ...(Array.isArray(fallback?.images) ? fallback!.images : []),
   ]);
 
   const cleanFeatures =
@@ -196,7 +191,7 @@ export function normalizeProperty(
       ? raw.features.map((f) => String(f ?? '').trim()).filter(Boolean)
       : Array.isArray(fallback?.features) && fallback.features.length > 0
       ? fallback.features.map((f) => String(f ?? '').trim()).filter(Boolean)
-      : [...DEFAULT_PROPERTY_FEATURES];
+      : [];
 
   const cleanContractTerms = Array.isArray(raw?.contractTerms)
     ? raw.contractTerms.map((t) => String(t ?? '').trim()).filter(Boolean)
@@ -228,7 +223,7 @@ export function normalizeProperty(
     propertyType: raw?.propertyType || fallback?.propertyType || 'property',
     subUnitsCount:
       Number(raw?.subUnitsCount ?? (baseSections?.length || fallback?.subUnitsCount || 1)) || 1,
-    subtitle: String(raw?.subtitle ?? fallback?.subtitle ?? `شاليه واستراحة ${safeName} الراقية`),
+    subtitle: String(raw?.subtitle ?? fallback?.subtitle ?? ''),
     location: String(raw?.location ?? fallback?.location ?? 'الرياض'),
     coordinates,
     isPublished: raw?.isPublished !== undefined ? Boolean(raw.isPublished) : (fallback?.isPublished ?? true),
@@ -240,20 +235,15 @@ export function normalizeProperty(
     hasBreakfast: raw?.hasBreakfast ?? fallback?.hasBreakfast ?? false,
     hasCoordinatorServices: raw?.hasCoordinatorServices ?? fallback?.hasCoordinatorServices ?? false,
     sections: baseSections && baseSections.length > 0 ? baseSections : undefined,
-    capacity: Number(raw?.capacity ?? fallback?.capacity ?? 20) || 20,
-    bedrooms: Number(raw?.bedrooms ?? fallback?.bedrooms ?? 2) || 2,
-    bathrooms: Number(raw?.bathrooms ?? fallback?.bathrooms ?? 2) || 2,
-    areaM2: Number(raw?.areaM2 ?? fallback?.areaM2 ?? 400) || 400,
-    poolType: String(raw?.poolType ?? fallback?.poolType ?? 'مسبح خاص'),
     coverImage: cleanCover,
-    images: cleanImages.length > 0 ? cleanImages : [cleanCover],
+    images: cleanImages,
     videoUrls: cleanVideoUrls,
     ...(cleanVideoItems ? { videoItems: cleanVideoItems } : {}),
     features: cleanFeatures,
     contractTerms: cleanContractTerms,
-    iban: String(raw?.iban ?? fallback?.iban ?? ''),
-    bankName: String(raw?.bankName ?? fallback?.bankName ?? 'مصرف الراجحي'),
-    accountHolder: String(raw?.accountHolder ?? fallback?.accountHolder ?? safeName),
+    iban: String(raw?.iban ?? fallback?.iban ?? '').trim(),
+    bankName: String(raw?.bankName ?? fallback?.bankName ?? 'مصرف الراجحي').trim(),
+    accountHolder: String(raw?.accountHolder ?? fallback?.accountHolder ?? '').trim(),
     ...((raw?.bankQrImage ?? fallback?.bankQrImage) ? { bankQrImage: String(raw?.bankQrImage ?? fallback?.bankQrImage) } : {}),
     defaultDeposit: Number(raw?.defaultDeposit ?? fallback?.defaultDeposit ?? 300) || 300,
     insuranceAmount: Number(raw?.insuranceAmount ?? fallback?.insuranceAmount ?? 500) || 500,
@@ -565,32 +555,76 @@ export function findMatchedSection(
   return undefined;
 }
 
+/** الشروط الافتراضية عند عدم تخصيص شروط للعقار أو القسم */
+export const DEFAULT_CONTRACT_TERMS: string[] = [
+  'يلتزم المستأجر بالمحافظة على كافة مرافق الشاليه ومحتوياته وتسليمه في موعد الخروج المحدد.',
+  'يُعاد مبلغ التأمين المسترد كاملاً عند المغادرة بعد معاينة الحارس وسلامة كافة المرافق والتجهيزات.',
+  'العربون المدفوع غير قابل للاسترداد في حال إلغاء الحجز من طرف المستأجر.',
+];
+
+const normalizeTermText = (t: string) => String(t ?? '').replace(/\s+/g, ' ').trim();
+
+/** شروط المجموعة: شروطها + شروط كل وحدة (والأقسام المختارة)، والشرط المتشابه يُسجَّل مرة واحدة فقط */
+export function mergeGroupTerms(property?: Property, allProperties?: Property[]): string[] | null {
+  if (!property?.isMergedProperty || !allProperties || allProperties.length === 0) return null;
+  const ids =
+    property.mergedPropertyIds && property.mergedPropertyIds.length > 0
+      ? property.mergedPropertyIds
+      : property.mergedConfig?.linkedPropertyIds || [];
+  const units = ids
+    .map((id) => allProperties.find((p) => p.id === id))
+    .filter((p): p is Property => Boolean(p));
+  if (units.length === 0) return null;
+  const selections = property.mergedConfig?.sectionSelections || {};
+  const lists: string[][] = [property.contractTerms || []];
+  for (const u of units) {
+    lists.push(u.contractTerms || []);
+    const picked = selections[u.id];
+    for (const s of u.sections || []) {
+      if (!picked || picked.length === 0 || picked.includes(s.id)) lists.push(s.contractTerms || []);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const raw of list) {
+      const t = normalizeTermText(raw);
+      if (t && !seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
 export function resolveContractTemplateAndTerms(params: {
   property?: Property;
   sectionId?: string;
   sectionName?: string;
   globalFallbackTemplate?: string;
+  /** كل العقارات: تُستخدم لدمج شروط وحدات المجموعة عند حجز المجموعة كاملة */
+  allProperties?: Property[];
 }): {
   template: string;
   terms: string[];
   source: 'section' | 'property' | 'global';
   matchedSection?: PropertySection;
 } {
-  const { property, sectionId, sectionName, globalFallbackTemplate = '' } = params;
+  const { property, sectionId, sectionName, globalFallbackTemplate = '', allProperties } = params;
   const matchedSection = findMatchedSection(property, sectionId, sectionName);
 
-  const defaultTerms = [
-    'يلتزم المستأجر بالمحافظة على كافة مرافق الشاليه ومحتوياته وتسليمه في موعد الخروج المحدد.',
-    'يُعاد مبلغ التأمين المسترد كاملاً عند المغادرة بعد معاينة الحارس وسلامة كافة المرافق والتجهيزات.',
-    'العربون المدفوع غير قابل للاسترداد في حال إلغاء الحجز من طرف المستأجر.',
-  ];
+  const defaultTerms = DEFAULT_CONTRACT_TERMS;
 
-  const terms =
+  const baseTerms =
     matchedSection?.contractTerms && matchedSection.contractTerms.length > 0
       ? matchedSection.contractTerms
       : property?.contractTerms && property.contractTerms.length > 0
       ? property.contractTerms
       : defaultTerms;
+
+  const isFullGroupBooking = (!sectionId || sectionId === 'all') && !sectionName;
+  const terms = (isFullGroupBooking ? mergeGroupTerms(property, allProperties) : null) ?? baseTerms;
 
   if (matchedSection?.contractTemplate && matchedSection.contractTemplate.trim()) {
     return {
@@ -633,16 +667,11 @@ export function createDefaultSectionsForProperty(
     {
       id: `sec-${now}-1`,
       name: 'القسم الأول',
-      title: 'قسم الضيافة والمسبح',
-      subtitle: 'قسم مجهز بمجلس ضيافة ومسبح مستقل',
+      title: 'القسم الأول',
+      subtitle: '',
       priceWeekday: Math.round((prop.basePriceWeekday || 1000) * 0.6),
       priceWeekend: Math.round((prop.basePriceWeekend || 1400) * 0.6),
-      capacity: Math.round((prop.capacity || 20) * 0.6),
-      bedrooms: 1,
-      bathrooms: 1,
-      areaM2: Math.round((prop.areaM2 || 400) * 0.5),
-      poolType: prop.poolType || 'مسبح خاص',
-      features: ['مجلس ضيافة', 'مسبح خاص'],
+      features: [],
       images: [...(prop.images || [])],
       coverImage: prop.coverImage,
       isAvailable: true,
@@ -652,16 +681,11 @@ export function createDefaultSectionsForProperty(
     {
       id: `sec-${now}-2`,
       name: 'القسم الثاني',
-      title: 'قسم الاسترخاء والجلسات',
-      subtitle: 'قسم مجهز بجلسات خارجية وحديقة هادئة',
+      title: 'القسم الثاني',
+      subtitle: '',
       priceWeekday: Math.round((prop.basePriceWeekday || 1000) * 0.5),
       priceWeekend: Math.round((prop.basePriceWeekend || 1400) * 0.5),
-      capacity: Math.round((prop.capacity || 20) * 0.5),
-      bedrooms: 1,
-      bathrooms: 1,
-      areaM2: Math.round((prop.areaM2 || 400) * 0.5),
-      poolType: prop.poolType || 'مسبح خاص',
-      features: ['صالة جلوس', 'حديقة خارجية'],
+      features: [],
       images: [...(prop.images || [])],
       coverImage: prop.coverImage,
       isAvailable: true,
@@ -1017,16 +1041,11 @@ export function executePropertyOrSectionTransfer(
         weekday: srcSec.priceWeekday || src.seasonalPricing.weekday,
         weekend: srcSec.priceWeekend || src.seasonalPricing.weekend,
       },
-      capacity: srcSec.capacity || src.capacity,
-      bedrooms: srcSec.bedrooms || src.bedrooms,
-      bathrooms: srcSec.bathrooms || src.bathrooms,
-      areaM2: srcSec.areaM2 || src.areaM2,
-      poolType: srcSec.poolType || src.poolType,
       coverImage: srcSec.coverImage || src.coverImage,
       images: srcSec.images && srcSec.images.length > 0 ? [...srcSec.images] : [...(src.images || [])],
       videoUrls: standaloneVideoUrls,
       videoItems: standaloneVideoItems,
-      features: srcSec.features && srcSec.features.length > 0 ? [...srcSec.features] : [...(src.features || [])],
+      features: [],
       hasBreakfast: srcSec.hasBreakfast ?? src.hasBreakfast ?? false,
       hasCoordinatorServices: srcSec.hasCoordinatorServices ?? src.hasCoordinatorServices ?? false,
       contractTemplate: srcSec.contractTemplate || src.contractTemplate,
@@ -1034,6 +1053,10 @@ export function executePropertyOrSectionTransfer(
         srcSec.contractTerms && srcSec.contractTerms.length > 0
           ? [...srcSec.contractTerms]
           : [...(src.contractTerms || [])],
+      ...(srcSec.bankName !== undefined ? { bankName: srcSec.bankName } : {}),
+      ...(srcSec.accountHolder !== undefined ? { accountHolder: srcSec.accountHolder } : {}),
+      ...(srcSec.iban !== undefined ? { iban: srcSec.iban } : {}),
+      ...(srcSec.bankQrImage !== undefined ? { bankQrImage: srcSec.bankQrImage } : {}),
       isMergedProperty: false,
       mergedConfig: undefined,
       mergedPropertyIds: undefined,
@@ -1151,6 +1174,10 @@ export function executePropertyOrSectionTransfer(
           hasCoordinatorServices: src.hasCoordinatorServices ?? false,
           contractTemplate: src.contractTemplate,
           contractTerms: [...(src.contractTerms || [])],
+          ...(src.bankName ? { bankName: src.bankName } : {}),
+          ...(src.accountHolder ? { accountHolder: src.accountHolder } : {}),
+          ...(src.iban ? { iban: src.iban } : {}),
+          ...(src.bankQrImage ? { bankQrImage: src.bankQrImage } : {}),
         },
       ];
     }
@@ -1248,7 +1275,7 @@ export function executePropertyOrSectionTransfer(
       bathrooms: srcSec ? srcSec.bathrooms : src.bathrooms,
       areaM2: srcSec ? srcSec.areaM2 : src.areaM2,
       poolType: srcSec ? srcSec.poolType : src.poolType,
-      features: srcSec ? [...srcSec.features] : [...src.features],
+      features: srcSec ? [...(srcSec.features || [])] : [...(src.features || [])],
       images: srcSec && srcSec.images?.length ? [...srcSec.images] : [...src.images],
       coverImage: srcSec ? srcSec.coverImage || src.coverImage : src.coverImage,
       videoUrls: srcSec?.videoUrls?.length
@@ -1501,15 +1528,15 @@ export function getFullUnitMergedSummary(prop?: Partial<Property> | null): Merge
         })
         .join('\n') || safeProp.subtitle;
 
-    const totalCapacity = sectionDescriptions.reduce((acc, s) => acc + s.capacity, 0) || safeProp.capacity;
-    const totalBedrooms = sectionDescriptions.reduce((acc, s) => acc + s.bedrooms, 0) || safeProp.bedrooms;
-    const totalBathrooms = sectionDescriptions.reduce((acc, s) => acc + s.bathrooms, 0) || safeProp.bathrooms;
-    const totalAreaM2 = sectionDescriptions.reduce((acc, s) => acc + s.areaM2, 0) || safeProp.areaM2;
+    const totalCapacity = sectionDescriptions.reduce((acc, s) => acc + s.capacity, 0) || (safeProp.capacity || 0);
+    const totalBedrooms = sectionDescriptions.reduce((acc, s) => acc + s.bedrooms, 0) || (safeProp.bedrooms || 0);
+    const totalBathrooms = sectionDescriptions.reduce((acc, s) => acc + s.bathrooms, 0) || (safeProp.bathrooms || 0);
+    const totalAreaM2 = sectionDescriptions.reduce((acc, s) => acc + s.areaM2, 0) || (safeProp.areaM2 || 0);
 
     const poolParts = Array.from(
       new Set(sectionDescriptions.map((s) => (s.poolType || '').trim()).filter(Boolean))
     );
-    const combinedPoolType = poolParts.length > 0 ? poolParts.join(' + ') : safeProp.poolType;
+    const combinedPoolType = poolParts.length > 0 ? poolParts.join(' + ') : (safeProp.poolType || '');
 
     const featuresSet = new Set<string>();
     const combinedFeatures: string[] = [];
@@ -1544,11 +1571,11 @@ export function getFullUnitMergedSummary(prop?: Partial<Property> | null): Merge
     sectionsLabel: safeProp.name,
     combinedDescription: safeProp.subtitle,
     sectionDescriptions: [],
-    totalCapacity: safeProp.capacity,
-    totalBedrooms: safeProp.bedrooms,
-    totalBathrooms: safeProp.bathrooms,
-    totalAreaM2: safeProp.areaM2,
-    combinedPoolType: safeProp.poolType,
+    totalCapacity: safeProp.capacity || 0,
+    totalBedrooms: safeProp.bedrooms || 0,
+    totalBathrooms: safeProp.bathrooms || 0,
+    totalAreaM2: safeProp.areaM2 || 0,
+    combinedPoolType: safeProp.poolType || '',
     combinedFeatures: [...(safeProp.features || [])],
     priceWeekday: prices.weekday,
     priceWeekend: prices.weekend,
@@ -1985,7 +2012,8 @@ export interface EstateOption {
   weekend: number;
 }
 
-const linkedIdsOf = (p: Property): string[] => {
+const linkedIdsOf = (p?: Property | null): string[] => {
+  if (!p) return [];
   const t = p.mergedConfig?.mergeType;
   if (t === 'linked_properties' || (!t && p.mergedPropertyIds?.length)) {
     return p.mergedConfig?.linkedPropertyIds || p.mergedPropertyIds || [];
@@ -1993,7 +2021,8 @@ const linkedIdsOf = (p: Property): string[] => {
   return [];
 };
 
-export function findEstateParent(selected: Property, all: Property[]): Property | null {
+export function findEstateParent(selected: Property | undefined | null, all: Property[]): Property | null {
+  if (!selected) return null;
   if (linkedIdsOf(selected).length > 0) return selected;
   return all.find((p) => p.id !== selected.id && linkedIdsOf(p).includes(selected.id)) || null;
 }
@@ -2037,7 +2066,7 @@ export function getEstateOptions(parent: Property, all: Property[]): EstateOptio
   return opts;
 }
 
-export const isLinkedEstate = (p: Property): boolean => linkedIdsOf(p).length > 0;
+export const isLinkedEstate = (p?: Property | null): boolean => linkedIdsOf(p).length > 0;
 
 export function getUnitNightPrice(
   unit: Property,
@@ -2124,6 +2153,28 @@ export function getPartsNightPrice(parts: EstatePartRef[], all: Property[], over
   return parts.reduce((sum, p) => sum + getPartNightPrice(p, all, overrides, dateKey), 0);
 }
 
+/** الرسوم الإدارية لليلة واحدة لجزء من عقار مدمج (تخصيص اليوم ثم رسوم الوحدة الافتراضية) */
+export function getPartAdminFee(part: EstatePartRef, all: Property[], overrides: PriceOverrides, dateKey: string): number {
+  const u = all.find((x) => x.id === part.propertyId);
+  if (!u) return 0;
+  const ovs = overrides as Record<string, { adminFee?: number } | undefined>;
+  const ov = (part.sectionId !== 'all' ? ovs[`${u.id}_${part.sectionId}_${dateKey}`] : undefined) || ovs[`${u.id}_${dateKey}`];
+  if (ov?.adminFee !== undefined) return Math.max(0, Number(ov.adminFee) || 0);
+  return isWeekendDateKey(dateKey) ? (u.administrativeFees?.weekend ?? 150) : (u.administrativeFees?.weekday ?? 100);
+}
+
+/** مجموع الرسوم الإدارية لليلة واحدة لكل الوحدات المختارة في حجز المجموعة (رسوم كل وحدة تُحتسب مرة واحدة) */
+export function getPartsAdminFee(parts: EstatePartRef[], all: Property[], overrides: PriceOverrides, dateKey: string): number {
+  const seen = new Set<string>();
+  let sum = 0;
+  parts.forEach((p) => {
+    if (seen.has(p.propertyId)) return;
+    seen.add(p.propertyId);
+    sum += getPartAdminFee(p, all, overrides, dateKey);
+  });
+  return sum;
+}
+
 export function bookingOccupiesPart(
   b: { propertyId: string; sectionId?: string; estateParts?: EstatePartRef[]; bookedTargets?: BookingTargetUnit[] },
   part: EstatePartRef,
@@ -2208,7 +2259,7 @@ export function resolveBankInfo(
   if (sec?.iban && sec.iban.trim()) {
     return {
       bankName: (sec.bankName || prop.bankName || '').trim(),
-      accountHolder: (sec.accountHolder || prop.accountHolder || sec.name || '').trim(),
+      accountHolder: (sec.accountHolder || prop.accountHolder || '').trim(),
       iban: sec.iban.trim(),
       qrImage: sec.bankQrImage || '',
       source: 'section',

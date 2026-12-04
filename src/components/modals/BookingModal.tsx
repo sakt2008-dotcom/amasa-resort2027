@@ -89,7 +89,7 @@ export const BookingModal: React.FC = () => {
       setDepositReceiptFile(null);
       setCustNationalId('');
       setVehiclePlate('');
-      setGuestsCountInput(prop?.capacity ? String(prop.capacity) : '');
+      setGuestsCountInput('');
       setReceiptUploadError(null);
     }
   }, [bookingModalOpen, preselectedDateForBooking, preselectedSectionForBooking, selectedPropertyId, properties, isAdmin, currentMarketerId, todayStr, coordinators, selectedCoordId]);
@@ -97,6 +97,7 @@ export const BookingModal: React.FC = () => {
   if (!bookingModalOpen) return null;
 
   const activeProp = properties.find((p) => p.id === propId) || properties[0];
+  if (!activeProp) return null;
   const activeSection =
     selectedSectionId !== 'all' && activeProp.sections
       ? activeProp.sections.find((s) => s.id === selectedSectionId)

@@ -5,26 +5,22 @@ import {
   Layers,
   Plus,
   Trash2,
-  UserCheck,
-  CreditCard,
-  FileText,
   Upload,
-  Film,
   Loader2,
   Home,
   LayoutGrid,
-  MessageCircle,
   ChevronLeft,
   Save,
   RotateCcw,
   AlertTriangle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { Property, PropertySection } from '../../types';
+import { Property } from '../../types';
 import { uploadPhotoFile } from '../../lib/mediaStorage';
 import { VideoUploader, SmartVideoPlayer } from '../video/VideoUploader';
 import { buildDefaultUnitContractTemplate, getPropertyKind } from '../../lib/propertyUtils';
 import { BankQrField } from './BankQrField';
+import { MergeUnitsModal } from './MergeUnitsModal';
 import { Sheet, Seg, Field, Acts, Act, Row, Head, IconBtn } from '../ui/kit';
 import type { Ico } from '../ui/kit';
 
@@ -34,12 +30,13 @@ interface AddPropertyModalProps {
   onSuccess?: (newProperty: Property) => void;
 }
 
+// estate = المجموعة (تربط وحدات موجودة) ، unit = وحدة مستقلة ، section = قسم داخل وحدة
 type Kind = 'estate' | 'unit' | 'section';
 
 const KIND_INFO: Record<Kind, { title: string; hint: string; icon: React.ElementType }> = {
-  estate: { title: 'عقار', hint: 'يضم وحدتين — مثل حمران', icon: Building2 },
-  unit: { title: 'وحدة', hint: 'تضم قسمين — مثل الترف', icon: Home },
-  section: { title: 'قسم', hint: 'جزء من وحدة — مثل قسم النساء', icon: LayoutGrid },
+  unit: { title: 'وحدة', hint: 'وحدة مستقلة — مثل الكوخ أو الترف', icon: Home },
+  estate: { title: 'مجموعة', hint: 'تجمع وحدات موجودة — مثل المزرعة (الكوخ + الترف)', icon: Building2 },
+  section: { title: 'قسم', hint: 'جزء من وحدة — مثل القسم الأول من الترف', icon: LayoutGrid },
 };
 
 const DEFAULT_TERMS = [
@@ -49,6 +46,9 @@ const DEFAULT_TERMS = [
   'العربون المدفوع غير قابل للاسترداد في حال إلغاء الحجز من طرف المستأجر.',
 ];
 
+const DEFAULT_DEPOSIT_TEMPLATE =
+  'يرجى تحويل مبلغ العربون خلال مهلة التثبيت وإرسال صورة الإيصال لتأكيد الحجز وإصدار العقد الرسمي.';
+
 export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onClose, onSuccess }) => {
   const { addProperty, addPropertySection, guardsList, isAdmin, canViewProperties, properties } = useApp();
 
@@ -56,6 +56,7 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
   const [parentId, setParentId] = useState<string>('');
 
   const [name, setName] = useState('');
+  // وصف المكان: القالب الذي يظهر في أيقونة «معلومات المكان» بصفحة الحجوزات
   const [subtitle, setSubtitle] = useState('');
 
   // media
@@ -66,14 +67,25 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
   const [isUploadingAlbum, setIsUploadingAlbum] = useState(false);
   const [albumProgress, setAlbumProgress] = useState('');
 
-  // contract
+  // location
+  const [locationText, setLocationText] = useState('');
+  const [mapsUrl, setMapsUrl] = useState('');
+  const [locationVideo, setLocationVideo] = useState('');
+
+  // services
+  const [hasBreakfast, setHasBreakfast] = useState<'yes' | 'no'>('no');
+  const [hasCoordinator, setHasCoordinator] = useState<'yes' | 'no'>('no');
+
+  // templates
+  const [depositTemplate, setDepositTemplate] = useState(DEFAULT_DEPOSIT_TEMPLATE);
   const [contractTouched, setContractTouched] = useState(false);
   const [contractTemplate, setContractTemplate] = useState('');
   const [contractTerms, setContractTerms] = useState<string[]>([...DEFAULT_TERMS]);
   const [newTermText, setNewTermText] = useState('');
 
-  // bank + guard (العقار والوحدة المستقلة فقط)
-  const [bankName, setBankName] = useState('');
+  // times + iban + guard (الوحدة المستقلة فقط)
+  const [checkInTime, setCheckInTime] = useState('');
+  const [checkOutTime, setCheckOutTime] = useState('');
   const [iban, setIban] = useState('');
   const [accountHolder, setAccountHolder] = useState('');
   const [bankQrImage, setBankQrImage] = useState('');
@@ -84,19 +96,18 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const estates = useMemo(() => properties.filter((p) => getPropertyKind(p) === 'estate'), [properties]);
   const units = useMemo(() => properties.filter((p) => getPropertyKind(p) === 'unit'), [properties]);
 
   if (!isOpen) return null;
 
   const parent = properties.find((p) => p.id === parentId);
-  // الوحدة داخل عقار والقسم داخل وحدة يرثان الحارس والبنك من أبيهما
-  const inheritsOwnerInfo = kind === 'section' || (kind === 'unit' && Boolean(parentId));
+  // القسم يرث الحارس والآيبان من وحدته
+  const inheritsOwnerInfo = kind === 'section';
 
   const previewTemplate = buildDefaultUnitContractTemplate(
     kind === 'section'
       ? { unitLabel: parent?.name || 'اسم الوحدة', sectionLabel: name.trim() || 'اسم القسم' }
-      : { unitLabel: name.trim() || (kind === 'estate' ? 'اسم العقار' : 'اسم الوحدة') }
+      : { unitLabel: name.trim() || 'اسم الوحدة' }
   );
   const templateValue = contractTouched ? contractTemplate : previewTemplate;
 
@@ -109,11 +120,18 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
     setImagesList([]);
     setExtraImageUrl('');
     setVideoUrlsList([]);
+    setLocationText('');
+    setMapsUrl('');
+    setLocationVideo('');
+    setHasBreakfast('no');
+    setHasCoordinator('no');
+    setDepositTemplate(DEFAULT_DEPOSIT_TEMPLATE);
     setContractTouched(false);
     setContractTemplate('');
     setContractTerms([...DEFAULT_TERMS]);
     setNewTermText('');
-    setBankName('');
+    setCheckInTime('');
+    setCheckOutTime('');
     setIban('');
     setAccountHolder('');
     setBankQrImage('');
@@ -145,15 +163,28 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
     setNewTermText('');
   };
 
+  // المجموعة لها نموذجها الخاص (ربط وحدات موجودة)
+  if (kind === 'estate') {
+    return (
+      <MergeUnitsModal
+        isOpen
+        onClose={close}
+        onSuccess={(p) => {
+          onSuccess?.(p);
+        }}
+      />
+    );
+  }
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin && !canViewProperties) return;
     if (!kind) {
-      setErrorMsg('اختر النوع أولاً: عقار أو وحدة أو قسم');
+      setErrorMsg('اختر النوع أولاً: وحدة أو مجموعة');
       return;
     }
     if (!name.trim()) {
-      setErrorMsg(`يرجى إدخال اسم ${KIND_INFO[kind].title}`);
+      setErrorMsg('يرجى إدخال اسم ' + KIND_INFO[kind].title);
       return;
     }
     if (kind === 'section' && !parentId) {
@@ -161,7 +192,21 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
       return;
     }
 
-    // كل وحدة (مستقلة أو داخل عقار) يجب أن تُدخل الإدارة آيبانها بنفسها حتى لو تكرر
+    // منع التكرار: الاسم نفسه لوحدة مستقلة، أو لقسم داخل الوحدة نفسها
+    {
+      const norm = (v?: string) => (v || '').replace(/\s+/g, ' ').trim();
+      const wanted = norm(name);
+      const isChild = kind === 'section';
+      const dup = isChild
+        ? (properties.find((p) => p.id === parentId)?.sections || []).some((s) => norm(s.name) === wanted)
+        : properties.some((p) => norm(p.name) === wanted);
+      if (dup) {
+        setErrorMsg('الاسم (' + wanted + ') موجود مسبقاً' + (isChild ? ' داخل نفس الوحدة' : '') + '. اختر اسماً مختلفاً حتى لا يتكرر.');
+        return;
+      }
+    }
+
+    // كل وحدة يجب أن تُدخل الإدارة آيبانها بنفسها حتى لو تكرر
     if (kind === 'unit' && !iban.trim()) {
       setErrorMsg('أدخل رقم الآيبان لهذه الوحدة (إلزامي لكل وحدة حتى لو كان مكرراً)');
       return;
@@ -169,11 +214,13 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
 
     const cleanTerms = contractTerms.map((t) => t.trim()).filter(Boolean);
     const finalTemplate = contractTouched && contractTemplate.trim() ? contractTemplate : templateValue;
-    const videoItems = videoUrlsList.map((url, i) => ({ title: `فيديو ${i + 1}`, url }));
+    const videoItems = videoUrlsList.map((url, i) => ({ title: 'فيديو ' + (i + 1), url }));
     const cover = coverImage.trim() || imagesList[0] || '';
+    const breakfastFlag = hasBreakfast === 'yes';
+    const coordinatorFlag = hasCoordinator === 'yes';
 
-    // قسم، أو وحدة داخل عقار ← تُضاف كابن داخل الأب
-    if (kind === 'section' || (kind === 'unit' && parentId)) {
+    // قسم داخل وحدة ← يُضاف كابن داخل الأب
+    if (kind === 'section') {
       const created = addPropertySection(parentId, {
         name: name.trim(),
         title: name.trim(),
@@ -183,24 +230,18 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
         contractTemplate: finalTemplate,
         contractTerms: cleanTerms,
         videoItems,
-        ...(kind === 'unit'
-          ? {
-              iban: iban.trim(),
-              bankName: bankName.trim() || undefined,
-              accountHolder: accountHolder.trim() || name.trim(),
-              bankQrImage: bankQrImage || undefined,
-            }
-          : {}),
+        hasBreakfast: breakfastFlag,
+        hasCoordinatorServices: coordinatorFlag,
       });
       if (!created) {
-        setErrorMsg('تعذرت الإضافة، لم يتم العثور على الأب المحدد');
+        setErrorMsg('تعذرت الإضافة، لم يتم العثور على الوحدة المحددة');
         return;
       }
       close();
       return;
     }
 
-    // عقار أو وحدة مستقلة ← بطاقة رئيسية
+    // وحدة مستقلة ← بطاقة رئيسية
     let gId: string | undefined;
     let gName: string | undefined;
     let gPhone: string | undefined;
@@ -218,32 +259,35 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
       gPhone = customGuardPhone.trim();
     }
 
-    const isEstate = kind === 'estate';
     const newProperty = addProperty({
       name: name.trim(),
       subtitle: subtitle.trim() || undefined,
-      // الأسعار والإفطار تُضبط لاحقاً من صفحة ضبط الأسعار
+      // الأسعار والرسوم تُضبط من صفحاتها الخاصة وليس من هذا النموذج
       basePriceWeekday: 1000,
       basePriceWeekend: 1400,
       hasSections: false,
+      hasBreakfast: breakfastFlag,
+      hasCoordinatorServices: coordinatorFlag,
       coverImage: cover,
       images: imagesList,
       videoItems,
       videoUrls: videoUrlsList,
+      location: locationText.trim() || undefined,
+      googleMapsUrl: mapsUrl.trim() || undefined,
+      locationVideoUrl: locationVideo.trim() || undefined,
+      depositRequestTemplate: depositTemplate.trim() || undefined,
       contractTemplate: finalTemplate,
       contractTerms: cleanTerms.length > 0 ? cleanTerms : undefined,
-      bankName: bankName.trim(),
+      checkInTimeText: checkInTime.trim() || undefined,
+      checkOutTimeText: checkOutTime.trim() || undefined,
+      bankName: '',
       iban: iban.trim(),
-      accountHolder: accountHolder.trim() || name.trim(),
+      accountHolder: accountHolder.trim(),
       bankQrImage: bankQrImage || undefined,
       assignedGuardId: gId,
       assignedGuardName: gName,
       assignedGuardPhone: gPhone,
       assignedGuardNotes: gNotes,
-      isMergedProperty: isEstate,
-      mergedConfig: isEstate
-        ? { isMerged: true, mergeType: 'internal_units', requireBothAvailable: true }
-        : undefined,
       isPublished: true,
     });
 
@@ -251,7 +295,6 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
     close();
   };
 
-  const parentOptions = kind === 'section' ? units : kind === 'unit' ? estates : [];
   const label = kind ? KIND_INFO[kind].title : '';
   const coverNow = coverImage || imagesList[0];
 
@@ -259,14 +302,14 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
     <Sheet
       wide
       lockBackdrop
-      title={kind ? `إضافة ${label} جديد${kind === 'unit' ? 'ة' : ''}` : 'إضافة جديدة'}
+      title={kind ? 'إضافة ' + label + (kind === 'unit' ? ' جديدة' : ' جديد') : 'إضافة جديدة'}
       icon={Building2}
       tone="amy"
       onClose={close}
       footer={
         kind ? (
           <Acts cols={2}>
-            <Act submit form="add-prop-form" tone="ink" icon={Save} label={`حفظ ${label}`} />
+            <Act submit form="add-prop-form" tone="ink" icon={Save} label={'حفظ ' + label} />
             <Act tone="line" icon={X} label="إلغاء" onClick={close} />
           </Acts>
         ) : (
@@ -303,47 +346,61 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
               end={<Act small tone="line" label="تغيير" title="تغيير النوع" onClick={() => setKind(null)} />}
             />
 
-            {/* يتبع لمن؟ */}
-            {kind !== 'estate' && (
-              <Field label={kind === 'section' ? 'تابع لأي وحدة؟' : 'تابعة لأي عقار؟'} hint={kind === 'section' ? 'مطلوب' : 'اختياري'}>
+            {/* القسم يتبع وحدة */}
+            {kind === 'section' && (
+              <Field label="تابع لأي وحدة؟" hint="مطلوب">
                 <select value={parentId} onChange={(e) => setParentId(e.target.value)} className="kt-input">
-                  <option value="">{kind === 'section' ? '— اختر الوحدة —' : 'وحدة مستقلة (بدون عقار)'}</option>
-                  {parentOptions.map((p) => (
+                  <option value="">— اختر الوحدة —</option>
+                  {units.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
                   ))}
                 </select>
-                {kind === 'unit' && estates.length === 0 && <span className="kt-note">لا توجد عقارات بعد، ستُضاف كوحدة مستقلة.</span>}
               </Field>
             )}
 
-            {/* الاسم */}
-            <Field label={`اسم ${label}`}>
+            {/* 1) اسم الوحدة */}
+            <Field label={'اسم ' + label}>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={kind === 'section' ? 'مثال: قسم النساء' : 'مثال: الترف'}
+                placeholder={kind === 'section' ? 'مثال: القسم الأول' : 'مثال: الترف'}
                 className="kt-input"
               />
             </Field>
 
-            {/* الوصف المختصر */}
-            <Field label="الوصف المختصر" hint="يُرسل للعميل بواتساب">
+            {/* 2) موعد الدخول والخروج */}
+            {!inheritsOwnerInfo && (
+              <div className="kt-sub">
+                <p className="kt-sub-t">موعد الدخول والخروج</p>
+                <div className="kt-fields">
+                  <Field label="وقت الدخول">
+                    <input type="text" value={checkInTime} onChange={(e) => setCheckInTime(e.target.value)} placeholder="الساعة ٥ م" className="kt-input" />
+                  </Field>
+                  <Field label="وقت الخروج">
+                    <input type="text" value={checkOutTime} onChange={(e) => setCheckOutTime(e.target.value)} placeholder="الساعة ٢ م" className="kt-input" />
+                  </Field>
+                </div>
+              </div>
+            )}
+
+            {/* 3) وصف المكان — قالب أيقونة «معلومات المكان» في صفحة الحجوزات */}
+            <Field label="وصف المكان" hint="يظهر في أيقونة «معلومات المكان» بصفحة الحجوزات ويُرسل للعميل">
               <textarea
                 value={subtitle}
                 onChange={(e) => setSubtitle(e.target.value)}
-                rows={3}
-                placeholder="وصف قصير ومميز يصل للعميل كما هو"
+                rows={5}
+                placeholder="اكتب وصف المكان كما تريد أن يصل للعميل"
                 className="kt-input kt-ta"
               />
             </Field>
 
-            {/* الصور */}
+            {/* 4) الصور */}
             <div className="kt-sub">
               <p className="kt-sub-t">الصور ({imagesList.length})</p>
-              <label className={`kt-act lx-press kt-t-jade ${isUploadingAlbum ? 'opacity-70 pointer-events-none' : ''}`}>
+              <label className={'kt-act lx-press kt-t-jade ' + (isUploadingAlbum ? 'opacity-70 pointer-events-none' : '')}>
                 {isUploadingAlbum ? <Loader2 size={18} className="animate-spin" /> : <Upload size={18} strokeWidth={1.8} />}
                 <span>{isUploadingAlbum ? albumProgress || 'جاري الرفع…' : 'رفع صور من الجهاز'}</span>
                 <input
@@ -359,7 +416,7 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
                     const urls: string[] = [];
                     try {
                       for (let i = 0; i < files.length; i++) {
-                        setAlbumProgress(`رفع صورة ${i + 1} من ${files.length}...`);
+                        setAlbumProgress('رفع صورة ' + (i + 1) + ' من ' + files.length + '...');
                         const up = await uploadPhotoFile(files[i], (m) => setAlbumProgress(m));
                         if (up) urls.push(up);
                       }
@@ -393,7 +450,7 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
                   {imagesList.map((img, idx) => {
                     const isCover = coverNow === img;
                     return (
-                      <div key={idx} className={`kt-bk ${isCover ? 'kt-on' : ''}`}>
+                      <div key={idx} className={'kt-bk ' + (isCover ? 'kt-on' : '')}>
                         <div className="relative aspect-[4/3] rounded-[14px] overflow-hidden bg-[#F4EFFB]">
                           <img src={img} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                           {isCover && (
@@ -419,7 +476,7 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
               )}
             </div>
 
-            {/* الفيديوهات */}
+            {/* 5) الفيديوهات */}
             <div className="kt-sub">
               <p className="kt-sub-t">الفيديوهات ({videoUrlsList.length})</p>
               <VideoUploader propertyId="new-draft-property" onUploadSuccess={(url) => setVideoUrlsList((prev) => [...prev, url])} />
@@ -439,11 +496,125 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
               ))}
             </div>
 
-            {/* صيغة العقد */}
+            {/* 6) اللوكيشن + 7) فيديو اللوكيشن */}
+            {!inheritsOwnerInfo && (
+              <>
+                <div className="kt-sub">
+                  <p className="kt-sub-t">اللوكيشن</p>
+                  <div className="kt-fields">
+                    <Field label="العنوان / الحي" className="kt-wide">
+                      <input type="text" value={locationText} onChange={(e) => setLocationText(e.target.value)} placeholder="مثال: الرياض — حي ..." className="kt-input" />
+                    </Field>
+                    <Field label="رابط الموقع على خرائط Google" className="kt-wide">
+                      <input type="url" value={mapsUrl} onChange={(e) => setMapsUrl(e.target.value)} placeholder="https://maps.app.goo.gl/..." dir="ltr" className="kt-input" />
+                    </Field>
+                  </div>
+                </div>
+
+                <div className="kt-sub">
+                  <p className="kt-sub-t">فيديو اللوكيشن (طريق الوصول)</p>
+                  {!locationVideo && (
+                    <VideoUploader propertyId="new-draft-location" onUploadSuccess={(url) => setLocationVideo(url)} />
+                  )}
+                  {locationVideo && (
+                    <div className="kt-bk">
+                      <div className="relative rounded-[14px] overflow-hidden bg-black aspect-video">
+                        <SmartVideoPlayer url={locationVideo} className="w-full h-full object-cover" />
+                      </div>
+                      <Act small tone="garnS" icon={Trash2} label="حذف فيديو اللوكيشن" onClick={() => setLocationVideo('')} />
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* 8) الحارس */}
+            {!inheritsOwnerInfo ? (
+              <div className="kt-sub">
+                <p className="kt-sub-t">الحارس</p>
+                <Seg
+                  compact
+                  label="مصدر الحارس"
+                  value={guardMode}
+                  onChange={(v) => setGuardMode(v as 'existing' | 'new' | 'none')}
+                  items={[
+                    { id: 'existing', label: 'حارس موجود' },
+                    { id: 'new', label: 'حارس جديد' },
+                    { id: 'none', label: 'بدون حارس' },
+                  ]}
+                />
+                {guardMode === 'existing' && (
+                  <select aria-label="الحارس" value={guardId} onChange={(e) => setGuardId(e.target.value)} className="kt-input">
+                    {guardsList.length === 0 && <option value="">لا يوجد حراس مسجلون</option>}
+                    {guardsList.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} — {g.phone}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {guardMode === 'new' && (
+                  <div className="kt-fields">
+                    <Field label="اسم الحارس" className="kt-wide">
+                      <input type="text" value={customGuardName} onChange={(e) => setCustomGuardName(e.target.value)} className="kt-input" />
+                    </Field>
+                    <Field label="الجوال" className="kt-wide">
+                      <input type="tel" value={customGuardPhone} onChange={(e) => setCustomGuardPhone(e.target.value)} dir="ltr" className="kt-input kt-num" />
+                    </Field>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="kt-sub">
+                <p className="kt-note">
+                  <Layers size={16} strokeWidth={1.8} className="inline-block align-text-bottom me-1.5" />
+                  الحارس والآيبان من وحدة {parent ? '«' + parent.name + '»' : 'القسم'} تلقائياً.
+                </p>
+              </div>
+            )}
+
+            {/* الإفطار وخدمة التنسيق: يُذكران في العقد وطلب العربون */}
             <div className="kt-sub">
-              <p className="kt-sub-t">صيغة العقد</p>
+              <p className="kt-sub-t">الإفطار وخدمة التنسيق</p>
+              <Seg
+                compact
+                label="الإفطار"
+                value={hasBreakfast}
+                onChange={(v) => setHasBreakfast(v as 'yes' | 'no')}
+                items={[
+                  { id: 'yes', label: 'يوجد إفطار' },
+                  { id: 'no', label: 'لا يوجد إفطار' },
+                ]}
+              />
+              <Seg
+                compact
+                label="خدمة التنسيق"
+                value={hasCoordinator}
+                onChange={(v) => setHasCoordinator(v as 'yes' | 'no')}
+                items={[
+                  { id: 'yes', label: 'يوجد تنسيق' },
+                  { id: 'no', label: 'لا يوجد تنسيق' },
+                ]}
+              />
+            </div>
+
+            {/* 9) قالب طلب العربون */}
+            {!inheritsOwnerInfo && (
+              <Field label="قالب طلب العربون" hint="نص يظهر في ملف طلب العربون لهذه الوحدة">
+                <textarea
+                  value={depositTemplate}
+                  onChange={(e) => setDepositTemplate(e.target.value)}
+                  rows={3}
+                  className="kt-input kt-ta"
+                />
+              </Field>
+            )}
+
+            {/* 10) قالب عقد الإيجار */}
+            <div className="kt-sub">
+              <p className="kt-sub-t">قالب عقد الإيجار</p>
               <textarea
-                aria-label="صيغة العقد"
+                aria-label="قالب عقد الإيجار"
                 value={templateValue}
                 onChange={(e) => {
                   setContractTouched(true);
@@ -466,19 +637,19 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
               )}
             </div>
 
-            {/* شروط العقد */}
+            {/* شروط العقد الخاصة بالوحدة */}
             <div className="kt-sub">
               <p className="kt-sub-t">شروط {label} في العقد</p>
               {contractTerms.map((term, idx) => (
                 <div key={idx} className="flex items-start gap-2">
                   <textarea
-                    aria-label={`الشرط ${idx + 1}`}
+                    aria-label={'الشرط ' + (idx + 1)}
                     rows={2}
                     value={term}
                     onChange={(e) => setContractTerms((prev) => prev.map((t, i) => (i === idx ? e.target.value : t)))}
                     className="kt-input kt-ta flex-1 min-w-0"
                   />
-                  <IconBtn icon={X} tone="garn" label={`حذف الشرط ${idx + 1}`} onClick={() => setContractTerms((prev) => prev.filter((_, i) => i !== idx))} />
+                  <IconBtn icon={X} tone="garn" label={'حذف الشرط ' + (idx + 1)} onClick={() => setContractTerms((prev) => prev.filter((_, i) => i !== idx))} />
                 </div>
               ))}
               <input
@@ -498,73 +669,18 @@ export const AddPropertyModal: React.FC<AddPropertyModalProps> = ({ isOpen, onCl
               <Act tone="soft" icon={Plus} label="إضافة شرط" disabled={!newTermText.trim()} onClick={handleAddTerm} />
             </div>
 
-            {/* الحارس والبنك — للعقار والوحدة المستقلة فقط */}
-            {!inheritsOwnerInfo ? (
-              <>
-                <div className="kt-sub">
-                  <p className="kt-sub-t">الحارس</p>
-                  <Seg
-                    compact
-                    label="مصدر الحارس"
-                    value={guardMode}
-                    onChange={setGuardMode}
-                    items={[
-                      { id: 'existing', label: 'حارس موجود' },
-                      { id: 'new', label: 'حارس جديد' },
-                      { id: 'none', label: 'بدون حارس' },
-                    ]}
-                  />
-                  {guardMode === 'existing' && (
-                    <select aria-label="الحارس" value={guardId} onChange={(e) => setGuardId(e.target.value)} className="kt-input">
-                      {guardsList.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name} — {g.phone}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  {guardMode === 'new' && (
-                    <div className="kt-fields">
-                      <Field label="اسم الحارس" className="kt-wide">
-                        <input type="text" value={customGuardName} onChange={(e) => setCustomGuardName(e.target.value)} className="kt-input" />
-                      </Field>
-                      <Field label="الجوال" className="kt-wide">
-                        <input
-                          type="tel"
-                          value={customGuardPhone}
-                          onChange={(e) => setCustomGuardPhone(e.target.value)}
-                          dir="ltr"
-                          className="kt-input kt-num"
-                        />
-                      </Field>
-                    </div>
-                  )}
-                </div>
-
-              </>
-            ) : (
+            {/* 11) الآيبان مع صورة الكود */}
+            {kind === 'unit' && (
               <div className="kt-sub">
-                <p className="kt-note">
-                  <Layers size={16} strokeWidth={1.8} className="inline-block align-text-bottom me-1.5" />
-                  {kind === 'section' ? 'الحارس والحساب البنكي من وحدة' : 'الحارس من'} {parent ? `«${parent.name}»` : 'الأب'} تلقائياً.
-                </p>
-              </div>
-            )}
-
-            {kind !== 'section' && (
-              <div className="kt-sub">
-                <p className="kt-sub-t">الحساب البنكي{kind === 'unit' ? ' (إلزامي لكل وحدة)' : ''}</p>
+                <p className="kt-sub-t">الآيبان (إلزامي لكل وحدة)</p>
                 <div className="kt-fields">
-                  <Field label="اسم البنك">
-                    <input type="text" value={bankName} onChange={(e) => setBankName(e.target.value)} className="kt-input" />
+                  <Field label="اسم صاحب الحساب (المستفيد)" hint="يظهر مع الآيبان في طلب العربون" className="kt-wide">
+                    <input type="text" value={accountHolder} onChange={(e) => setAccountHolder(e.target.value)} placeholder="مثال: محمد عامر عمير الساعدي" className="kt-input" />
                   </Field>
-                  <Field label="صاحب الحساب">
-                    <input type="text" value={accountHolder} onChange={(e) => setAccountHolder(e.target.value)} className="kt-input" />
-                  </Field>
-                  <Field label={kind === 'unit' ? 'الآيبان (IBAN) *' : 'الآيبان (IBAN)'} className="kt-wide">
+                  <Field label="رقم الآيبان (IBAN) *" className="kt-wide">
                     <input type="text" value={iban} onChange={(e) => setIban(e.target.value)} placeholder="SA..." dir="ltr" className="kt-input" />
                   </Field>
-                  <Field label="رمز QR للحساب" hint="اختياري، يظهر في ملف طلب العربون" className="kt-wide">
+                  <Field label="صورة رمز QR للحساب" hint="تظهر في ملف طلب العربون" className="kt-wide">
                     <BankQrField value={bankQrImage} onChange={setBankQrImage} />
                   </Field>
                 </div>

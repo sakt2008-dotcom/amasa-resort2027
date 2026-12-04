@@ -249,6 +249,8 @@ export function getCommissionRateForBookingType(
   if (type === 'admin' || type === 'special') return 0;
   if (type === 'full') return 7;
   if (type === 'partial') return 5;
+  // حجز المشرف: بلا نسبة مسوق، وربح المشرف هو هامش الربح فقط
+  if (type === 'supervisor') return 0;
   return normalizeCommissionRatePercent(fallbackRate, 5);
 }
 
@@ -322,12 +324,11 @@ export function getSupervisorBookingTotalCredit(
   specialAdminFeeBoxes: SpecialAdminFeeBox[] = []
 ): number {
   if (!isSupervisorBooking(booking)) return 0;
-  const comm = getBookingCommissionAmount(booking);
   const fee =
     booking.supervisorFee !== undefined && booking.supervisorFee !== null
       ? Math.max(0, Number(booking.supervisorFee) || 0)
       : getBookingAdminFeeAmount(booking, properties, specialAdminFeeBoxes);
-  return comm + fee;
+  return fee;
 }
 
 /**
@@ -376,8 +377,8 @@ export function getSupervisorPayoutParts(
   if (isAdminDirectBooking(booking)) return { adminFee: 0, supervisorFee: 0, percent: 0, total: 0 };
   const fee = getBookingAdminFeeAmount(booking, properties, specialAdminFeeBoxes);
   if (isSupervisorBooking(booking)) {
-    const percent = getBookingCommissionAmount(booking);
-    return { adminFee: 0, supervisorFee: fee, percent, total: fee + percent };
+    // المشرف يربح هامش الربح (الرسوم) فقط بلا نسبة
+    return { adminFee: 0, supervisorFee: fee, percent: 0, total: fee };
   }
   return { adminFee: fee, supervisorFee: 0, percent: 0, total: fee };
 }

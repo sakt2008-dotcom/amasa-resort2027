@@ -28,7 +28,6 @@ import {
   ShoppingBag,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { INITIAL_COORDINATORS, INITIAL_COORDINATION_TASKS } from '../../data/mock';
 import { Coordinator, CoordinatorPermissions, CoordinationTask } from '../../types';
 import { Head, Row, Tag, Tile, Face, Acts, Act, Infos, Info, Stats, Stat, Seg, Switch, Field, Sheet, Acc, IconBtn } from '../ui/kit';
 import type { Ico } from '../ui/kit';
@@ -99,7 +98,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
       const saved = localStorage.getItem('amasa_coordination_tasks');
       if (saved) return JSON.parse(saved);
     } catch {}
-    return INITIAL_COORDINATION_TASKS;
+    return [];
   });
 
   const [activeFilter, setActiveFilter] = useState<'all' | 'in_progress' | 'completed' | 'team'>('all');
@@ -110,11 +109,11 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
   const [addTaskModalOpen, setAddTaskModalOpen] = useState(false);
   const [taskCustomerName, setTaskCustomerName] = useState('');
   const [taskCustomerPhone, setTaskCustomerPhone] = useState('');
-  const [taskProperty, setTaskProperty] = useState(properties[0]?.name || 'الترف');
+  const [taskProperty, setTaskProperty] = useState(properties[0]?.name || '');
   const [taskDate, setTaskDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [taskServiceTitle, setTaskServiceTitle] = useState('');
   const [taskServiceDetails, setTaskServiceDetails] = useState('');
-  const [taskCoordinatorId, setTaskCoordinatorId] = useState(coordinators[0]?.id || 'c1');
+  const [taskCoordinatorId, setTaskCoordinatorId] = useState(coordinators[0]?.id || '');
   const [taskPrice, setTaskPrice] = useState(1000);
 
   // New coordinator modal
@@ -137,6 +136,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
   const [editIban, setEditIban] = useState('');
   const [editSpecialty, setEditSpecialty] = useState('');
   const [editStatus, setEditStatus] = useState<'available' | 'busy'>('available');
+  const [editCustomTemplate, setEditCustomTemplate] = useState('');
   const [editCoordError, setEditCoordError] = useState<string | null>(null);
 
   // Delete coordinator confirmation modal state
@@ -220,6 +220,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
     if (!taskCustomerName || !taskServiceTitle) return;
 
     const assignedCoord = coordinators.find((c) => c.id === taskCoordinatorId) || coordinators[0];
+    if (!assignedCoord) return;
 
     const newTask: CoordinationTask = {
       id: `ct-${Date.now()}`,
@@ -316,6 +317,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
     setEditIban(coord.bankAccount || '');
     setEditSpecialty(coord.specialty || '');
     setEditStatus(coord.status || 'available');
+    setEditCustomTemplate(coord.customTemplate || '');
     setEditCoordError(null);
     setEditCoordModalOpen(true);
   };
@@ -337,6 +339,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
       bankAccount: editIban.trim(),
       specialty: editSpecialty.trim(),
       status: editStatus,
+      customTemplate: editCustomTemplate.trim() || undefined,
     });
 
     // Update existing coordination tasks if assigned to this coordinator
@@ -975,7 +978,7 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
               <Field label="اسم المنسقة *" className="kt-wide">
                 <input
                   type="text"
-                  placeholder="مثال: منى الحربي"
+                  placeholder="أدخل اسم المنسقة"
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
                   className="kt-input"
@@ -1048,6 +1051,15 @@ export const CoordinatorsSection: React.FC<CoordinatorsSectionProps> = ({ onOpen
                   onChange={(e) => setEditIban(e.target.value)}
                   dir="ltr"
                   className="kt-input"
+                />
+              </Field>
+              <Field label="قالب رسالة الإشعار الخاصة بالمنسقة (واتساب)" className="kt-wide">
+                <textarea
+                  className="kt-input kt-ta font-mono text-xs"
+                  rows={4}
+                  placeholder="اكتب صيغة رسالة الواتساب الخاصة بهذه المنسقة عند تأكيد الحجز..."
+                  value={editCustomTemplate}
+                  onChange={(e) => setEditCustomTemplate(e.target.value)}
                 />
               </Field>
             </div>

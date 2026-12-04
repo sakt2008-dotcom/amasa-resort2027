@@ -10,8 +10,21 @@ import { Act, Acts, Field, Info, Infos, Tag, Tile, type Ico, type Tone } from '.
 export { fmtN, nightsText } from '../../lib/format';
 import { fmtN } from '../../lib/format';
 
+/** علامات «مع الإفطار» / «مع تنسيق» تظهر فقط إذا كان الحجز يتضمنها (يراها المسوق والإدارة) */
+export const BkServiceTags: React.FC<{ bk: Booking }> = ({ bk }) => {
+  const hasBf = !bk.withoutBreakfast && Boolean(bk.breakfastOption || Number(bk.breakfastPrice) > 0);
+  const hasCo = Boolean(bk.coordinatorName || bk.coordinatorService || Number(bk.coordinatorPrice) > 0);
+  if (!hasBf && !hasCo) return null;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {hasBf ? <Tag tone="jade">مع الإفطار</Tag> : null}
+      {hasCo ? <Tag tone="amy">{bk.coordinatorService ? 'مع تنسيق · ' + bk.coordinatorService : 'مع تنسيق'}</Tag> : null}
+    </div>
+  );
+};
+
 /** رأس بطاقة الحجز: اسم العميل + رقم الحجز + بلاطات (الجوال/المسوق/الدخول/الخروج) */
-export const BkTop: React.FC<{ bk: Booking; todayStr: string }> = ({ bk, todayStr }) => {
+export const BkTop: React.FC<{ bk: Booking; todayStr: string; hideServices?: boolean }> = ({ bk, todayStr, hideServices }) => {
   const inToday = bk.checkInDate === todayStr;
   const outToday = bk.checkOutDate === todayStr;
   return (
@@ -35,6 +48,7 @@ export const BkTop: React.FC<{ bk: Booking; todayStr: string }> = ({ bk, todaySt
         <Info label="الدخول" hi={inToday} ltr={!inToday} value={inToday ? 'اليوم' : bk.checkInDate} />
         <Info label="الخروج" hi={outToday} ltr={!outToday} value={outToday ? 'اليوم' : bk.checkOutDate} />
       </Infos>
+      {hideServices ? null : <BkServiceTags bk={bk} />}
     </>
   );
 };

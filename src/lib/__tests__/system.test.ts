@@ -72,10 +72,18 @@ import {
   isWeekendDateKey,
   normalizeProperty,
   parseDateOverrideKey,
+  resolveBankInfo,
   resolveContractTemplateAndTerms,
   resolvePropertyHasSections,
 } from '../propertyUtils';
 import { INITIAL_PROPERTIES, INITIAL_TEMPLATES } from '../../data/mock';
+import {
+  isAccountLinkedToActiveStaff,
+  reconcileUserAccountsWithStaff,
+  OWNER_EMAIL,
+} from '../staffAccountUtils';
+import type { Marketer, UserAccount } from '../../types';
+import { stripHeavyDataUrlsForStorage } from '../storage';
 
 test('Financial helper: isBookingCheckedOut', () => {
   const b1: Booking = { id: 'b1', status: 'confirmed', checkedOut: true } as any;
@@ -101,8 +109,8 @@ test('Financial helper: isSupervisorBooking & commission', () => {
   } as any;
 
   assert.equal(isSupervisorBooking(sb), true);
-  assert.equal(getBookingCommissionAmount(sb), 100);
-  assert.equal(getSupervisorBookingTotalCredit(sb, [], []), 400);
+  assert.equal(getBookingCommissionAmount(sb), 0);
+  assert.equal(getSupervisorBookingTotalCredit(sb, [], []), 300);
 });
 
 test('QR code generator outputs valid data URI SVG', () => {
@@ -389,10 +397,12 @@ test('Property & section duplication deep-clones fields, preserves flags, and av
   assert.notEqual(dupProp.sections?.[0].id, originalProp.sections?.[0].id);
 
   // Mutating duplicated features/sections must not affect original
-  dupProp.features.push('ميزة إضافية');
-  dupProp.sections?.[0].features.push('ميزة قسم');
-  assert.equal(originalProp.features.length, 1);
-  assert.equal(originalProp.sections?.[0].features.length, 2);
+  (dupProp.features ??= []).push('ميزة إضافية');
+  if (dupProp.sections?.[0]) {
+    (dupProp.sections[0].features ??= []).push('ميزة قسم');
+  }
+  assert.equal(originalProp.features?.length, 1);
+  assert.equal(originalProp.sections?.[0].features?.length, 2);
 
   const dupSec = clonePropertySection(originalProp, originalProp.sections![0], 1700000000001);
   assert.notEqual(dupSec.id, originalProp.sections![0].id);
@@ -1082,14 +1092,14 @@ test('Phase 2: supervisor 3-part payout (normal admin fees + supervisor fees + p
   assert.deepEqual(regParts, { percent: 0, supervisorFee: 0, adminFee: 100, total: 100 });
 
   const supParts = getSupervisorPayoutParts(supervisorBk, INITIAL_PROPERTIES, []);
-  assert.deepEqual(supParts, { percent: 50, supervisorFee: 400, adminFee: 0, total: 450 });
+  assert.deepEqual(supParts, { percent: 0, supervisorFee: 400, adminFee: 0, total: 400 });
 
   const totalPayout = sumSupervisorPayout([regularBk, supervisorBk], INITIAL_PROPERTIES, []);
   assert.deepEqual(totalPayout, {
-    percent: 50,
+    percent: 0,
     supervisorFee: 400,
     adminFee: 100,
-    total: 550,
+    total: 500,
   });
 
   // Pre-checkout bookings are strictly excluded before customer checkout
@@ -1108,7 +1118,7 @@ test('Phase 3: Pricing engine, custom pricing periods, date overrides, merged es
   assert.equal(wdPrice, unit.basePriceWeekday);
   assert.equal(wePrice, unit.basePriceWeekend);
 
-  // 2) ليلة داخل موسم مخصص تتغلب على سعر الأسبوع
+  // 2) مواسم التسعير المخصصة معطّلة حالياً: يظل سعر وسط الأسبوع هو السعر الأساسي
   const customPeriods = [
     {
       id: 'cp-1',
@@ -1120,7 +1130,7 @@ test('Phase 3: Pricing engine, custom pricing periods, date overrides, merged es
     },
   ];
   const seasonalWdPrice = resolveUnitNightPrice(unit, weekdayDate, {}, customPeriods);
-  assert.equal(seasonalWdPrice, 1999);
+  assert.equal(seasonalWdPrice, unit.basePriceWeekday);
 
   // 3) تعديل يومي في التقويم dateOverrides يتغلب على الموسم
   const overrides = {
@@ -1295,4 +1305,194 @@ test('Supervisor wallet: admin fee of every NEW booking goes to the supervisor, 
   assert.equal(sum.adminFee, 300);
   assert.equal(sum.supervisorFee, 800);
   assert.equal(sum.total, 300 + 800 + sum.percent);
+});
+
+test('Reverting supervisor back to marketer preserves authorized staff link with the same email while rejecting unlinked emails', () => {
+  const ownerAcc: UserAccount = {
+    id: 'admin-owner',
+    role: 'admin',
+    name: 'الإدارة',
+    email: OWNER_EMAIL,
+  };
+  const revertedMarketer: Marketer = {
+    id: 'm-sup-1',
+    name: 'نورة المسوقة',
+    email: 'noura.sup@gmail.com',
+    phone: '0550001234',
+    avatar: '',
+    code: 'MK-105',
+    commissionRate: 5,
+    joinDate: '2026-01-01',
+    bankAccount: '',
+    bankName: 'مصرف الراجحي',
+    nationalId: '1000000000',
+    contract: {
+      contractNumber: 'MKT-CTR-2026-105',
+      contractDate: '2026-01-01',
+      expiryDate: '2027-01-01',
+      commissionRatePercent: 5,
+      status: 'active',
+      firstParty: 'إدارة AMASA RESORT',
+      firstPartyRepresentative: 'المدير العام',
+      secondParty: 'نورة المسوقة',
+      secondPartyPhone: '0550001234',
+      secondPartyEmail: 'noura.sup@gmail.com',
+      terms: [],
+      isSigned: true,
+      signedDate: '2026-01-01',
+    },
+    isSupervisor: false,
+    permissions: {
+      canCreateBooking: true,
+      canEditPrices: false,
+      canViewAllBookings: false,
+      canBlockDates: false,
+      canViewCustomerContacts: true,
+      canExportReports: false,
+      canViewFinancials: false,
+      canCreateContract: true,
+      canEditDeposit: true,
+      canViewDashboard: true,
+      canViewGuardTasks: false,
+      canViewCalendar: false,
+      canViewBookings: true,
+      canViewProperties: false,
+      canViewMarketers: false,
+      canViewMore: true,
+      canViewKayanDetergents: false,
+      canManageTemplates: false,
+      canViewRentalContract: false,
+      canViewActivityLogs: false,
+      canViewSupervisor: false,
+    },
+  };
+  const revertedAccountWithAdminId: UserAccount = {
+    id: 'admin-999',
+    role: 'marketer',
+    marketerId: 'm-sup-1',
+    isSupervisor: false,
+    name: 'نورة المسوقة',
+    email: 'Noura.Sup@gmail.com',
+  };
+  const unauthorizedEmailAccount: UserAccount = {
+    id: 'mk-unlinked',
+    role: 'marketer',
+    marketerId: 'missing-id',
+    name: 'غير مضاف',
+    email: 'stranger@gmail.com',
+  };
+
+  const staff = {
+    marketers: [revertedMarketer],
+    coordinators: [],
+    guardsList: [],
+  };
+
+  assert.deepEqual(isAccountLinkedToActiveStaff(revertedAccountWithAdminId, staff), {
+    linked: true,
+    matchedId: 'm-sup-1',
+    matchedName: 'نورة المسوقة',
+  });
+  assert.deepEqual(isAccountLinkedToActiveStaff(unauthorizedEmailAccount, staff), {
+    linked: false,
+  });
+
+  const rec = reconcileUserAccountsWithStaff(
+    [ownerAcc, revertedAccountWithAdminId, unauthorizedEmailAccount],
+    staff
+  );
+  assert.equal(rec.changed, true);
+  assert.deepEqual(rec.removedEmails, ['stranger@gmail.com']);
+  assert.equal(rec.accounts.length, 2);
+  assert.equal(rec.accounts[1].email, 'noura.sup@gmail.com');
+  assert.equal(rec.accounts[1].role, 'marketer');
+  assert.equal(rec.accounts[1].marketerId, 'm-sup-1');
+  assert.equal(rec.accounts[1].isSupervisor, false);
+});
+
+test('StorageService compaction strips oversized base64 data URLs while preserving booking metadata and normal URLs', () => {
+  const bigBase64 = `data:image/jpeg;base64,${'A'.repeat(5000)}`;
+  const smallDataUri = 'data:image/svg+xml;utf8,<svg></svg>';
+  const bookingPayload = [
+    {
+      id: 'bk-huge',
+      bookingNumber: 'BK-901',
+      customerName: 'عميل تجريبي',
+      depositReceiptUrl: bigBase64,
+      remainingReceiptDataUrl: bigBase64,
+      contractUrl: 'https://example.com/contract.pdf',
+      thumbnailUrl: smallDataUri,
+      totalPrice: 1500,
+    },
+  ];
+
+  const compacted = stripHeavyDataUrlsForStorage(bookingPayload);
+  assert.equal(compacted[0].id, 'bk-huge');
+  assert.equal(compacted[0].customerName, 'عميل تجريبي');
+  assert.equal(compacted[0].totalPrice, 1500);
+  assert.equal(compacted[0].depositReceiptUrl, '');
+  assert.equal(compacted[0].remainingReceiptDataUrl, '');
+  assert.equal(compacted[0].contractUrl, 'https://example.com/contract.pdf');
+  assert.equal(compacted[0].thumbnailUrl, smallDataUri);
+  // Original in-memory object remains untouched
+  assert.equal(bookingPayload[0].depositReceiptUrl.length > 5000, true);
+});
+
+test('Bank accountHolder never auto-fills with property or section name and preserves admin-entered name', () => {
+  const withoutHolder = normalizeProperty({
+    id: 'baylasan-1',
+    name: 'كوخ البيلسان',
+    iban: 'SA5510000031061018000107',
+  });
+  assert.equal(withoutHolder.accountHolder, '');
+
+  const withCustomHolder = normalizeProperty({
+    id: 'baylasan-2',
+    name: 'كوخ البيلسان',
+    iban: 'SA5510000031061018000107',
+    accountHolder: '  محمد عامر الساعدي  ',
+  });
+  assert.equal(withCustomHolder.accountHolder, 'محمد عامر الساعدي');
+
+  const sectionWithoutHolder = normalizeProperty({
+    id: 'estate-1',
+    name: 'استراحة الماسة',
+    iban: '',
+    accountHolder: '',
+    sections: [
+      {
+        id: 'sec-alma',
+        name: 'وحدة الما',
+        title: 'وحدة الما',
+        subtitle: '',
+        priceWeekday: 800,
+        priceWeekend: 1000,
+        features: [],
+        images: [],
+        isAvailable: true,
+        iban: 'SA1100000000000000000001',
+      },
+      {
+        id: 'sec-naya',
+        name: 'وحدة نايا',
+        title: 'وحدة نايا',
+        subtitle: '',
+        priceWeekday: 800,
+        priceWeekend: 1000,
+        features: [],
+        images: [],
+        isAvailable: true,
+        iban: 'SA1100000000000000000002',
+        accountHolder: 'خالد الساعدي',
+      },
+    ],
+  });
+
+  const secNoHolderBank = resolveBankInfo(sectionWithoutHolder, 'sec-alma', [sectionWithoutHolder]);
+  assert.equal(secNoHolderBank.accountHolder, '');
+  assert.equal(secNoHolderBank.iban, 'SA1100000000000000000001');
+
+  const secWithHolderBank = resolveBankInfo(sectionWithoutHolder, 'sec-naya', [sectionWithoutHolder]);
+  assert.equal(secWithHolderBank.accountHolder, 'خالد الساعدي');
+  assert.equal(secWithHolderBank.iban, 'SA1100000000000000000002');
 });

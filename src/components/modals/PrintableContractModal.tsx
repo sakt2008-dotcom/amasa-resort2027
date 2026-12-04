@@ -62,11 +62,7 @@ export const PrintableContractModal: React.FC<PrintableContractModalProps> = ({
     setNationalIdInput(liveBooking.customerNationalId || '');
     setVehiclePlateInput(liveBooking.vehiclePlate || '');
     setGuestsCountInput(
-      liveBooking.guestsCount
-        ? String(liveBooking.guestsCount)
-        : resolvedProperty?.capacity
-        ? String(resolvedProperty.capacity)
-        : ''
+      liveBooking.guestsCount ? String(liveBooking.guestsCount) : ''
     );
     setPdfFeedback(null);
     setPdfError(null);
@@ -83,6 +79,25 @@ export const PrintableContractModal: React.FC<PrintableContractModalProps> = ({
         ? Number(guestsCountInput)
         : liveBooking.guestsCount,
   };
+
+  const hasCoordService = Boolean(
+    liveBooking.coordinatorService ||
+    (liveBooking.coordinatorServicesList && liveBooking.coordinatorServicesList.length > 0) ||
+    liveBooking.coordinatorName ||
+    (liveBooking.coordinatorPrice && liveBooking.coordinatorPrice > 0)
+  );
+
+  const coordName = liveBooking.coordinatorName || (liveBooking.coordinatorServicesList && liveBooking.coordinatorServicesList[0]?.coordinatorName) || 'المنسقة';
+  const coordPhone = liveBooking.coordinatorPhone || (liveBooking.coordinatorServicesList && liveBooking.coordinatorServicesList[0]?.coordinatorPhone) || '';
+  const coordServiceTitle = liveBooking.coordinatorServicesList && liveBooking.coordinatorServicesList.length > 0
+    ? liveBooking.coordinatorServicesList.map((s: any) => `${s.title} (${s.price} ر.س)`).join(' + ')
+    : (liveBooking.coordinatorService || 'خدمة تنسيق المناسبات');
+
+  const coordWhatsappUrl = coordPhone
+    ? `https://wa.me/${coordPhone.replace(/\D/g, '').replace(/^0/, '966')}?text=${encodeURIComponent(
+        `إشعار حجز وتنسيق جديد للمنسقة ${coordName}:\n• رقم الحجز: ${liveBooking.bookingNumber || '—'}\n• العقار: ${resolvedProperty?.name || liveBooking.propertyName || 'الوحدة'}\n• العميل: ${liveBooking.customerName || 'الضيف'}\n• الجوال: ${liveBooking.customerPhone || '—'}\n• تاريخ الدخول: ${liveBooking.checkInDate || '—'}\n• الخدمة المطلوبة: ${coordServiceTitle}`
+      )}`
+    : undefined;
 
   const handleSaveContractFields = () => {
     if (liveBooking.id) {
@@ -246,6 +261,30 @@ export const PrintableContractModal: React.FC<PrintableContractModalProps> = ({
           </div>
         )}
 
+        {/* Coordinator Service Notification Notice */}
+        {hasCoordService && (
+          <div className="px-4 py-2.5 border-b border-pink-200 bg-pink-50 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-6 h-6 rounded-lg bg-pink-600 text-white flex items-center justify-center shrink-0 font-bold">🛎️</span>
+              <div className="min-w-0">
+                <span className="font-bold text-pink-900 block">خدمة تنسيق مطلوبة في هذا الحجز:</span>
+                <span className="text-pink-800 text-[11px] truncate block">المنسقة: {coordName} | الخدمة: {coordServiceTitle}</span>
+              </div>
+            </div>
+            {coordWhatsappUrl && (
+              <a
+                href={coordWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-1.5 bg-pink-700 hover:bg-pink-800 text-white rounded-xl font-bold inline-flex items-center gap-1.5 shadow-xs shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>إرسال إشعار المنسقة عبر واتساب</span>
+              </a>
+            )}
+          </div>
+        )}
+
         {/* Inline PDF Status / WhatsApp Handoff Notice */}
         {(savedNotice || pdfFeedback || pdfError) && (
           <div className="px-4 py-2.5 border-b border-stone-200 bg-emerald-50/90 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
@@ -285,6 +324,7 @@ export const PrintableContractModal: React.FC<PrintableContractModalProps> = ({
             property={resolvedProperty}
             guards={guardsList}
             marketers={marketers}
+            allProperties={properties}
           />
         </div>
       </div>

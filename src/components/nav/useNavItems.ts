@@ -125,7 +125,7 @@ export function useNavItems() {
       short: 'المشرف',
       icon: ShieldCheck,
       lux: 'shield',
-      hidden: !canViewSupervisor,
+      hidden: true, // صفحة المشرف محذوفة: المشرف يعمل كالإدارة ومحفظته في المزيد > الأمور المالية
     },
     {
       id: 'properties',

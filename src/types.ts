@@ -7,12 +7,12 @@ export interface PropertySection {
   subtitle: string;
   priceWeekday: number;
   priceWeekend: number;
-  capacity: number;
-  bedrooms: number;
-  bathrooms: number;
-  areaM2: number;
-  poolType: string;
-  features: string[];
+  capacity?: number;
+  bedrooms?: number;
+  bathrooms?: number;
+  areaM2?: number;
+  poolType?: string;
+  features?: string[];
   images: any[];
   coverImage?: any;
   videoUrls?: string[];
@@ -112,6 +112,8 @@ export interface MergedQuickPackage {
 }
 
 export interface MergedPropertyConfig {
+  /** الأقسام المختارة من كل وحدة داخل المجموعة (معرّف الوحدة ← معرّفات الأقسام) */
+  sectionSelections?: Record<string, string[]>;
   isMerged: boolean; // هل العقار عبارة عن دمج بين استراحتين
   mergeType: 'linked_properties' | 'internal_units'; // دمج استراحتين مسجلتين أو دمج وحدتين داخليتين (مثل حمران)
   linkedPropertyIds?: string[]; // معرفات الاستراحتين المدمجتين بالنظام
@@ -144,14 +146,14 @@ export interface Property {
   hasBreakfast?: boolean; // هل الوحدة تحتوي على إفطار (يوجد / لا يوجد)
   hasCoordinatorServices?: boolean; // هل الوحدة تحتوي على خدمات منسقات (يوجد / لا يوجد)
   sections?: PropertySection[];
-  capacity: number;
-  bedrooms: number;
-  bathrooms: number;
-  areaM2: number;
-  poolType: string;
+  capacity?: number;
+  bedrooms?: number;
+  bathrooms?: number;
+  areaM2?: number;
+  poolType?: string;
   coverImage: any;
   images: any[];
-  features: string[];
+  features?: string[];
   contractTerms: string[];
   contractTemplate?: string;
   iban: string;
@@ -181,6 +183,12 @@ export interface Property {
   wifiPassword?: string;
   arrivalInstructions?: string;
   breakfastNote?: string;
+  /** وقت تقديم الفطور (يُكتب مرة واحدة في ضبط الأسعار ويُستخدم في العقد والقوالب ولوحة المتابعة) */
+  breakfastTimeText?: string;
+  /** رابط فيديو اللوكيشن (طريق الوصول) */
+  locationVideoUrl?: string;
+  /** قالب طلب العربون: نص يُضاف تلقائياً في ملف طلب العربون */
+  depositRequestTemplate?: string;
   notes?: string;
 }
 
@@ -211,6 +219,10 @@ export interface MarketerPermissions {
   canApprovePayouts?: boolean;
   canViewAdminFeesLedger?: boolean;
   canManageExpenses?: boolean;
+  /** إظهار زر «حجز المشرف» في صفحة الحجوزات */
+  canUseSupervisorBooking?: boolean;
+  /** إظهار زر «حجز الإدارة» في صفحة الحجوزات */
+  canUseAdminBooking?: boolean;
 }
 
 export interface MarketerContract {
@@ -547,6 +559,8 @@ export interface AppNotification {
   title: string;
   description: string;
   timestamp: string;
+  /** وقت إنشاء التنبيه بالمللي ثانية — يُستخدم لحذف التنبيهات تلقائيًا بعد أسبوع */
+  createdAtMs?: number;
   read: boolean;
   readBy?: string[];
   type: 'booking' | 'deposit_request' | 'deposit_confirmed' | 'deposit_expired' | 'commission' | 'permission' | 'checkout' | 'insurance' | 'system' | 'broadcast';
@@ -638,6 +652,7 @@ export interface Coordinator {
   bankAccount?: string;
   nationalId?: string;
   permissions?: CoordinatorPermissions;
+  customTemplate?: string;
 }
 
 export interface CoordinationTask {

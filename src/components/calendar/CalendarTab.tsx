@@ -34,16 +34,15 @@ import {
   Paperclip,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { getPropertyKind, getHierarchyLabels, findEstateParent, getEstateOptions, isLinkedEstate, getEstateNightPrice, estateBookingBlocksUnit } from '../../lib/propertyUtils';
+import { getPropertyKind, getHierarchyLabels, findEstateParent, getEstateOptions, isLinkedEstate, getEstateNightPrice, estateBookingBlocksUnit, getEstateParts, partKey, describeEstateParts, getPartsNightPrice } from '../../lib/propertyUtils';
 import { PropertySelect } from '../shared/PropertySelect';
 import { EstateOptionsBar } from '../shared/EstateOptionsBar';
+import { EstateBookingBuilder } from '../shared/EstateBookingBuilder';
 import { Head, Seg, Row, Tag, Choice, Acts, Act, Infos, Info, Stats, Stat, Rate, Field, Sheet, Switch } from '../ui/kit';
 import { FilePick } from '../dashboard/DashboardCards';
 import { nightsText } from '../../lib/format';
 import type { Ico } from '../ui/kit';
 import { Property, SeasonalPricing, AdministrativeFees, CustomFeeItem, PropertyBreakfastPricing } from '../../types';
-import { AdministrativeFeesLedgerModal } from '../more/AdministrativeFeesLedgerModal';
-import { CustomPricingSection } from './CustomPricingSection';
 import { prepareReceiptFileForAppStorage } from '../../lib/bookingReceipts';
 
 export const CalendarTab: React.FC = () => {
@@ -72,6 +71,12 @@ export const CalendarTab: React.FC = () => {
     updatePropertySection,
     cancelBooking,
     addBooking,
+    requestDeposit,
+    confirmBookingWithReceipt,
+    marketers,
+    currentMarketer,
+    pendingBookingHoldFocus,
+    setPendingBookingHoldFocus,
   } = useApp();
 
   const hasCalendarFullAccess = isAdmin || canViewCalendar;
@@ -86,6 +91,8 @@ export const CalendarTab: React.FC = () => {
 
   const [activeSectionId, setActiveSectionId] = useState<string>('all');
   const [selectMode, setSelectMode] = useState<'range' | 'multi'>('range');
+  // التحديد الابتدائي (اليوم) افتراضي فقط؛ أول نقرة من المستخدم تبدأ تحديدًا جديدًا ولا تُحسب نقرة ثانية
+  const [selectionTouched, setSelectionTouched] = useState(false);
   const [selectedDates, setSelectedDates] = useState<string[]>(() => {
     const now = new Date();
     const y = now.getFullYear();
@@ -96,11 +103,8 @@ export const CalendarTab: React.FC = () => {
   const [year, setYear] = useState<number>(() => new Date().getFullYear());
   const [month, setMonth] = useState<number>(() => new Date().getMonth()); // 0-indexed
   const [priceInput, setPriceInput] = useState<number>(3000);
-  const [panelMode, setPanelMode] = useState<'prices' | 'seasons'>('prices');
   const [targetStatus, setTargetStatus] = useState<'available' | 'blocked'>('available');
   const [savedStatusSuccess, setSavedStatusSuccess] = useState(false);
-  const [savedPriceSuccess, setSavedPriceSuccess] = useState(false);
-  const [calendarSize, setCalendarSize] = useState<'compact' | 'normal' | 'large'>('normal');
   const [quickSelectionMode, setQuickSelectionMode] = useState<'custom' | 'month' | 'weekday' | 'weekend'>('custom');
 
   // Quick Selection Helpers
@@ -166,18 +170,16 @@ export const CalendarTab: React.FC = () => {
   };
 
   // Seasonal Pricing Editing States (إمكانية تعديل وحفظ سعر أنماط المواسم)
-  const [isEditingSeasons, setIsEditingSeasons] = useState(false);
   const [seasonalInputs, setSeasonalInputs] = useState<SeasonalPricing>(() => ({
-    weekday: selectedProperty.seasonalPricing?.weekday || 2500,
-    weekend: selectedProperty.seasonalPricing?.weekend || 3500,
-    summer: selectedProperty.seasonalPricing?.summer || 2800,
-    eid: selectedProperty.seasonalPricing?.eid || 4500,
-    vacation: selectedProperty.seasonalPricing?.vacation || 3200,
+    weekday: selectedProperty?.seasonalPricing?.weekday || 2500,
+    weekend: selectedProperty?.seasonalPricing?.weekend || 3500,
+    summer: selectedProperty?.seasonalPricing?.summer || 2800,
+    eid: selectedProperty?.seasonalPricing?.eid || 4500,
+    vacation: selectedProperty?.seasonalPricing?.vacation || 3200,
   }));
-  const [savedSeasonsSuccess, setSavedSeasonsSuccess] = useState(false);
 
   useEffect(() => {
-    if (selectedProperty.seasonalPricing) {
+    if (selectedProperty?.seasonalPricing) {
       setSeasonalInputs({
         weekday: selectedProperty.seasonalPricing.weekday,
         weekend: selectedProperty.seasonalPricing.weekend,
@@ -186,22 +188,14 @@ export const CalendarTab: React.FC = () => {
         vacation: selectedProperty.seasonalPricing.vacation,
       });
     }
-  }, [selectedPropertyId, selectedProperty.seasonalPricing]);
-
-  const handleSaveSeasonalPricing = () => {
-    updatePropertySeasonalPricing(selectedPropertyId, seasonalInputs);
-    setSavedSeasonsSuccess(true);
-    setTimeout(() => {
-      setSavedSeasonsSuccess(false);
-    }, 2200);
-  };
+  }, [selectedPropertyId, selectedProperty?.seasonalPricing]);
 
   // Breakfast Pricing & Availability Container per Property (عنصر إعدادات وتسعير الإفطار لكل عقار)
   const [breakfastInputs, setBreakfastInputs] = useState<PropertyBreakfastPricing>(() => {
-    if (selectedProperty.breakfastPricing) {
+    if (selectedProperty?.breakfastPricing) {
       return { ...selectedProperty.breakfastPricing };
     }
-    const def = selectedProperty.defaultBreakfastPrice !== undefined ? selectedProperty.defaultBreakfastPrice : 150;
+    const def = selectedProperty?.defaultBreakfastPrice !== undefined ? selectedProperty.defaultBreakfastPrice : 150;
     return {
       enabled: true,
       weekday: def,
@@ -216,10 +210,10 @@ export const CalendarTab: React.FC = () => {
   const [appliedBreakfastDatesSuccess, setAppliedBreakfastDatesSuccess] = useState(false);
 
   useEffect(() => {
-    if (selectedProperty.breakfastPricing) {
+    if (selectedProperty?.breakfastPricing) {
       setBreakfastInputs({ ...selectedProperty.breakfastPricing });
     } else {
-      const def = selectedProperty.defaultBreakfastPrice !== undefined ? selectedProperty.defaultBreakfastPrice : 150;
+      const def = selectedProperty?.defaultBreakfastPrice !== undefined ? selectedProperty.defaultBreakfastPrice : 150;
       setBreakfastInputs({
         enabled: true,
         weekday: def,
@@ -229,63 +223,78 @@ export const CalendarTab: React.FC = () => {
         vacation: def,
       });
     }
-  }, [selectedPropertyId, selectedProperty.breakfastPricing, selectedProperty.defaultBreakfastPrice]);
+  }, [selectedPropertyId, selectedProperty?.breakfastPricing, selectedProperty?.defaultBreakfastPrice]);
+
+  const [breakfastTimeInput, setBreakfastTimeInput] = useState(selectedProperty?.breakfastTimeText || '');
+  useEffect(() => {
+    setBreakfastTimeInput(selectedProperty?.breakfastTimeText || '');
+  }, [selectedPropertyId, selectedProperty?.breakfastTimeText]);
+  const saveBreakfastTime = () => {
+    if (!selectedProperty) return;
+    const v = breakfastTimeInput.trim();
+    if (v === (selectedProperty.breakfastTimeText || '')) return;
+    updateProperty(selectedPropertyId, { breakfastTimeText: v || undefined });
+  };
 
   const handleSaveBreakfastPricing = () => {
-    updatePropertyBreakfastPricing(selectedPropertyId, breakfastInputs);
+    updatePropertyBreakfastPricing(selectedPropertyId, {
+      ...breakfastInputs,
+      enabled: Boolean(selectedProperty?.hasBreakfast),
+    });
     setSavedBreakfastSuccess(true);
     setTimeout(() => setSavedBreakfastSuccess(false), 2200);
   };
 
   const activeBreakfastAmount = useMemo(() => {
-    if (!breakfastInputs.enabled) return 0;
     return breakfastInputs[selectedBreakfastTier] ?? breakfastInputs.weekday;
   }, [breakfastInputs, selectedBreakfastTier]);
 
   const handleApplyBreakfastToDates = () => {
+    updatePropertyBreakfastPricing(selectedPropertyId, {
+      ...breakfastInputs,
+      enabled: Boolean(selectedProperty?.hasBreakfast),
+    });
     if (selectedDates.length === 0) return;
     const validDates = selectedDates.filter((d) => d >= todayStr && !isDateBooked(d));
     if (validDates.length === 0) return;
 
     setDateOverridesBulk(selectedPropertyId, validDates, {
-      breakfastPrice: breakfastInputs.enabled ? activeBreakfastAmount : 0,
+      breakfastPrice: activeBreakfastAmount,
     });
     setAppliedBreakfastDatesSuccess(true);
     setTimeout(() => setAppliedBreakfastDatesSuccess(false), 2200);
   };
 
   // Administrative Fees states (الرسوم الإدارية المقتطعة من سعر الليلة لكل عقار بشكل مستقل)
-  const [adminFeesLedgerOpen, setAdminFeesLedgerOpen] = useState(false);
-  const [adminFeesInputs, setAdminFeesInputs] = useState<AdministrativeFees>(() => ({
-    weekday: selectedProperty.administrativeFees?.weekday ?? 100,
-    weekend: selectedProperty.administrativeFees?.weekend ?? 150,
-    vacation: selectedProperty.administrativeFees?.vacation ?? 150,
-    eid: selectedProperty.administrativeFees?.eid ?? 200,
-    summer: selectedProperty.administrativeFees?.summer ?? 100,
-    customFees: selectedProperty.administrativeFees?.customFees || [],
-  }));
-  const [selectedFeeTier, setSelectedFeeTier] = useState<string>('weekday');
-  const [customFeeNameInput, setCustomFeeNameInput] = useState('');
-  const [customFeeAmountInput, setCustomFeeAmountInput] = useState<number>(50);
-  const [isAddingCustomFee, setIsAddingCustomFee] = useState(false);
-  const [savedAdminFeeSuccess, setSavedAdminFeeSuccess] = useState(false);
+  // حجز المشرف: هامش الربح (الكلي − الأساسي) يذهب لمحفظة المشرف بدون نسبة مسوق
+  const [supBookingModalOpen, setSupBookingModalOpen] = useState(false);
+  const [supBasePrice, setSupBasePrice] = useState<number>(0);
+  const [supMargin, setSupMargin] = useState<number>(0);
+  const [supOrder, setSupOrder] = useState<('base' | 'fee' | 'total')[]>(['base', 'fee']);
+  const [supDraft, setSupDraft] = useState<{ k: string; v: string } | null>(null);
+  const [supAssigneeId, setSupAssigneeId] = useState<string>('');
+  const [supDepositReq, setSupDepositReq] = useState<{ message: string; whatsappUrl: string } | null>(null);
+  const [supContractUrl, setSupContractUrl] = useState<string | null>(null);
   const [appliedAdminFeeSuccess, setAppliedAdminFeeSuccess] = useState(false);
 
   // Property Base (سعر الليلة الأساسي لصاحب العقار) & Administrative Fee (الرسوم الإدارية)
   // السعر الإجمالي بالتقويم = سعر الليلة الأساسي + سعر الرسوم الإدارية
   const [feeWeekdayBasePrice, setFeeWeekdayBasePrice] = useState<number>(() => {
-    return selectedProperty.basePriceWeekday || 1000;
+    return selectedProperty?.basePriceWeekday || 1000;
   });
   const [feeWeekdayAdminFee, setFeeWeekdayAdminFee] = useState<number>(() => {
-    return selectedProperty.administrativeFees?.weekday ?? 100;
+    return selectedProperty?.administrativeFees?.weekday ?? 100;
   });
 
   const [feeWeekendBasePrice, setFeeWeekendBasePrice] = useState<number>(() => {
-    return selectedProperty.basePriceWeekend || 1400;
+    return selectedProperty?.basePriceWeekend || 1400;
   });
   const [feeWeekendAdminFee, setFeeWeekendAdminFee] = useState<number>(() => {
-    return selectedProperty.administrativeFees?.weekend ?? 150;
+    return selectedProperty?.administrativeFees?.weekend ?? 150;
   });
+
+  // مسودة كتابة سعر الليلة الكلي (للسماح بالكتابة الحرة ثم التصحيح عند الخروج من الخانة)
+  const [totalDraft, setTotalDraft] = useState<{ k: string; v: string } | null>(null);
 
   // Computed total prices in calendar
   const feeWeekdayTotalPrice = feeWeekdayBasePrice + feeWeekdayAdminFee;
@@ -306,62 +315,82 @@ export const CalendarTab: React.FC = () => {
   const activeAdminFee = isFeeWeekday ? feeWeekdayAdminFee : feeWeekendAdminFee;
   const activeTotalPrice = isFeeWeekday ? feeWeekdayTotalPrice : feeWeekendTotalPrice;
 
-  // 1. عند تعديل سعر الليلة (السعر الظاهر بالتقويم):
-  // يتحدّث سعر المالك تلقائياً = سعر الليلة - الرسوم الإدارية
-  const handleNightPriceChange = (val: number) => {
-    const nightPrice = Math.max(0, val);
-    setPriceInput(nightPrice);
-    const ownerPrice = Math.max(0, nightPrice - activeAdminFee);
-    if (isFeeWeekday) {
-      setFeeWeekdayBasePrice(ownerPrice);
+  // المعادلة العامة: السعر الأساسي + الرسوم = سعر الليلة الكلي
+  // حرية الإدخال: يُدخل المستخدم أي خانتين فتُحسب الثالثة تلقائياً (آخر خانتين تم تعديلهما هما المدخلتان)
+  type FeeField = 'base' | 'fee' | 'total';
+  const [feeOrderWeekday, setFeeOrderWeekday] = useState<FeeField[]>(['base', 'fee']);
+  const [feeOrderWeekend, setFeeOrderWeekend] = useState<FeeField[]>(['base', 'fee']);
+
+  const computeFeeSplit = (tier: 'weekday' | 'weekend', field: FeeField, raw: number) => {
+    const isWe = tier === 'weekend';
+    const curBase = isWe ? feeWeekendBasePrice : feeWeekdayBasePrice;
+    const curFee = isWe ? feeWeekendAdminFee : feeWeekdayAdminFee;
+    const order = isWe ? feeOrderWeekend : feeOrderWeekday;
+    const nextOrder: FeeField[] = order.includes(field) ? [order.find((f) => f !== field) as FeeField, field] : [order[1], field];
+    const v: Record<FeeField, number> = { base: curBase, fee: curFee, total: curBase + curFee };
+    let val = Math.max(0, Number.isFinite(raw) ? raw : 0);
+    const derived = (['base', 'fee', 'total'] as FeeField[]).find((f) => !nextOrder.includes(f)) as FeeField;
+    const other = nextOrder[0];
+    // لا يُسمح بأن يتجاوز الأساسي أو الرسوم السعر الكلي، ولا أن يقل الكلي عن أي منهما
+    if (derived !== 'total') {
+      if (field === 'total') val = Math.max(val, v[other]);
+      else val = Math.min(val, v.total);
+    }
+    v[field] = val;
+    if (derived === 'total') v.total = v.base + v.fee;
+    else if (derived === 'fee') v.fee = v.total - v.base;
+    else v.base = v.total - v.fee;
+    return { base: v.base, fee: v.fee, total: v.total, order: nextOrder, clamped: val !== Math.max(0, Number.isFinite(raw) ? raw : 0) };
+  };
+
+  const commitFeeField = (tier: 'weekday' | 'weekend', field: FeeField, raw: number) => {
+    const res = computeFeeSplit(tier, field, raw);
+    if (tier === 'weekend') {
+      setFeeWeekendBasePrice(res.base);
+      setFeeWeekendAdminFee(res.fee);
+      setFeeOrderWeekend(res.order);
     } else {
-      setFeeWeekendBasePrice(ownerPrice);
+      setFeeWeekdayBasePrice(res.base);
+      setFeeWeekdayAdminFee(res.fee);
+      setFeeOrderWeekday(res.order);
     }
+    if (tier === feePricingTab) setPriceInput(res.total);
   };
 
-  // 2. عند تعديل سعر المالك (سعر الليلة الأساسي):
-  // يتحدّث سعر الليلة تلقائياً = سعر المالك + الرسوم الإدارية
-  const handleOwnerBasePriceChange = (val: number) => {
-    const ownerPrice = Math.max(0, val);
-    if (isFeeWeekday) {
-      setFeeWeekdayBasePrice(ownerPrice);
-    } else {
-      setFeeWeekendBasePrice(ownerPrice);
-    }
-    const nightPrice = ownerPrice + activeAdminFee;
-    setPriceInput(nightPrice);
+  const feeFieldValue = (tier: 'weekday' | 'weekend', field: FeeField) => {
+    if (totalDraft?.k === tier + ':' + field) return totalDraft.v;
+    const b = tier === 'weekend' ? feeWeekendBasePrice : feeWeekdayBasePrice;
+    const f = tier === 'weekend' ? feeWeekendAdminFee : feeWeekdayAdminFee;
+    return field === 'base' ? b : field === 'fee' ? f : b + f;
   };
 
-  // 3. عند تعديل الرسوم الإدارية:
-  // يتحدّث سعر الليلة تلقائياً = سعر المالك + الرسوم الإدارية
-  const handleAdminFeeChange = (val: number) => {
-    const fee = Math.max(0, val);
-    if (isFeeWeekday) {
-      setFeeWeekdayAdminFee(fee);
-    } else {
-      setFeeWeekendAdminFee(fee);
-    }
-    const nightPrice = activeBasePrice + fee;
-    setPriceInput(nightPrice);
-  };
+  const feeFieldProps = (tier: 'weekday' | 'weekend', field: FeeField) => ({
+    value: feeFieldValue(tier, field),
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      const k = tier + ':' + field;
+      setTotalDraft({ k, v: e.target.value });
+      if (e.target.value === '') return;
+      const v = Number(e.target.value);
+      if (!Number.isNaN(v) && !computeFeeSplit(tier, field, v).clamped) commitFeeField(tier, field, v);
+    },
+    onBlur: () => {
+      if (totalDraft?.k === tier + ':' + field) {
+        const v = Number(totalDraft.v);
+        if (totalDraft.v !== '' && !Number.isNaN(v)) commitFeeField(tier, field, v);
+        setTotalDraft(null);
+      }
+    },
+  });
 
-  const handleAdjustNightPrice = (delta: number) => {
-    const newPrice = Math.max(0, priceInput + delta);
-    handleNightPriceChange(newPrice);
-  };
-
-  const handleSyncFromCalendarPrice = () => {
-    const calendarNum = Number(priceInput) || Number(selectedDatePrice) || activeTotalPrice;
-    if (calendarNum > 0) {
-      handleNightPriceChange(calendarNum);
-    }
-  };
+  const handleNightPriceChange = (val: number) => commitFeeField(feePricingTab, 'total', val);
+  const handleOwnerBasePriceChange = (val: number) => commitFeeField(feePricingTab, 'base', val);
+  const handleAdminFeeChange = (val: number) => commitFeeField(feePricingTab, 'fee', val);
 
   // Admin Booking Modal State (حجز الإدارة - تعديل مباشر من الإدارة لسعر الليلة: لا يوجد رسوم إدارية ولا يوجد عمولة)
   const [adminBookingModalOpen, setAdminBookingModalOpen] = useState(false);
   const [adminCustName, setAdminCustName] = useState('');
   const [adminCustPhone, setAdminCustPhone] = useState('05');
-  const [adminCustomNightPrice, setAdminCustomNightPrice] = useState<number>(() => priceInput || activeTotalPrice || activeBasePrice);
+  const [adminCustomNightPrice, setAdminCustomNightPrice] = useState<number>(() => activeBasePrice || priceInput || activeTotalPrice);
   const [adminBookingDeposit, setAdminBookingDeposit] = useState<number>(250);
   const [adminBookingNotes, setAdminBookingNotes] = useState('');
   const [adminUpdateCalendarPrice, setAdminUpdateCalendarPrice] = useState<boolean>(false);
@@ -371,7 +400,8 @@ export const CalendarTab: React.FC = () => {
 
   const handleOpenAdminBookingModal = () => {
     // حجز الإدارة: تعديل مباشر لسعر الليلة، لا يوجد رسوم إدارية (0 ر.س) ولا يوجد عمولة (0%)
-    setAdminCustomNightPrice(priceInput || activeTotalPrice || activeBasePrice);
+    setSelectedPartKeys(null);
+    setAdminCustomNightPrice(activeBasePrice || priceInput || activeTotalPrice);
     setAdminBookingDeposit(selectedProperty.defaultDeposit || 250);
     setAdminCustName('');
     setAdminCustPhone('05');
@@ -398,6 +428,18 @@ export const CalendarTab: React.FC = () => {
     const checkOut = nextD.toISOString().split('T')[0];
     const nights = datesToBook.length;
 
+    if (!adminCustName.trim()) {
+      setAdminReceiptError('فضلاً أدخل اسم العميل قبل تأكيد الحجز.');
+      return;
+    }
+    {
+      const ph = adminCustPhone.trim();
+      if (ph === '' || ph === '05' || ph.replace(/\D/g, '').length < 9) {
+        setAdminReceiptError('فضلاً أدخل رقم جوال العميل بصيغة صحيحة (مثال: 0551234567).');
+        return;
+      }
+    }
+
     // حجز الإدارة: لا يوجد رسوم إدارية (0 ر.س) ولا يوجد عمولة مسوق (0%)
     const totalFees = 0;
     const baseTotal = adminCustomNightPrice * nights;
@@ -405,35 +447,43 @@ export const CalendarTab: React.FC = () => {
     const commission = 0;
     const propertyNet = total; // كامل السعر المباشر صافي للعقار
 
-    addBooking({
-      propertyId: selectedPropertyId,
-      propertyName: selectedProperty.name,
-      sectionId: activeSectionId !== 'all' ? activeSectionId : undefined,
-      customerName: adminCustName.trim() || 'حجز إدارة مباشر',
-      customerPhone: adminCustPhone.trim() || '0500000000',
-      checkInDate: checkIn,
-      checkOutDate: checkOut,
-      nightsCount: nights,
-      nightlyPrice: adminCustomNightPrice,
-      totalPrice: total,
-      adminFee: 0,
-      commissionRatePercent: 0,
-      marketerCommission: 0,
-      propertyNetPayout: propertyNet,
-      depositPaid: adminBookingDeposit,
-      remainingAmount: Math.max(0, total - adminBookingDeposit),
-      insuranceAmount: selectedProperty.insuranceAmount || 500,
-      bookingType: 'admin',
-      bookingCategory: 'admin',
-      isAdminBooking: true,
-      customAdminNightlyPrice: adminCustomNightPrice,
-      depositReceiptUrl: adminDepositReceiptFile?.dataUrl,
-      depositReceiptName: adminDepositReceiptFile?.name,
-      receiptFileName: adminDepositReceiptFile?.name,
-      receiptDataUrl: adminDepositReceiptFile?.dataUrl,
-      notes: `👑 حجز الإدارة (سعر مباشر: ${adminCustomNightPrice} ر.س/ليلة - لا رسوم إدارية 0 ر.س ولا عمولة مسوق 0%): صافي العقار ${propertyNet} ر.س كاملاً | ${adminBookingNotes.trim()}`,
-      status: 'confirmed',
-    });
+    try {
+      addBooking({
+        propertyId: selectedPropertyId,
+        propertyName: selectedProperty.name,
+        sectionId: isEstateSelf ? undefined : activeSectionId !== 'all' ? activeSectionId : undefined,
+        sectionName: isEstateSelf ? estatePartsLabel : undefined,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        customerName: adminCustName.trim(),
+        customerPhone: adminCustPhone.trim(),
+        checkInDate: checkIn,
+        checkOutDate: checkOut,
+        nightsCount: nights,
+        nightlyPrice: adminCustomNightPrice,
+        totalPrice: total,
+        adminFee: 0,
+        commissionRatePercent: 0,
+        marketerCommission: 0,
+        propertyNetPayout: propertyNet,
+        depositPaid: adminBookingDeposit,
+        remainingAmount: Math.max(0, total - adminBookingDeposit),
+        insuranceAmount: selectedProperty.insuranceAmount || 500,
+        bookingType: 'admin',
+        bookingCategory: 'admin',
+        isAdminBooking: true,
+        customAdminNightlyPrice: adminCustomNightPrice,
+        depositReceiptUrl: adminDepositReceiptFile?.dataUrl,
+        depositReceiptName: adminDepositReceiptFile?.name,
+        receiptFileName: adminDepositReceiptFile?.name,
+        receiptDataUrl: adminDepositReceiptFile?.dataUrl,
+        notes: `👑 حجز الإدارة (سعر مباشر: ${adminCustomNightPrice} ر.س/ليلة - لا رسوم إدارية 0 ر.س ولا عمولة مسوق 0%): صافي العقار ${propertyNet} ر.س كاملاً | ${adminBookingNotes.trim()}`,
+        status: 'confirmed',
+      });
+    } catch (err: any) {
+      setAdminReceiptError(err?.message || 'تعذر تأكيد حجز الإدارة');
+      showBlockedAlert(err?.message || 'تعذر تأكيد حجز الإدارة');
+      return;
+    }
 
     if (adminUpdateCalendarPrice) {
       setDateOverridesBulk(
@@ -454,18 +504,184 @@ export const CalendarTab: React.FC = () => {
     }, 1800);
   };
 
+  const supervisorList = (marketers || []).filter((m: any) => m.isSupervisor);
+
+  const handleOpenSupervisorBookingModal = () => {
+    setSelectedPartKeys(null);
+    setSupBasePrice(activeBasePrice);
+    setSupMargin(activeAdminFee);
+    setSupOrder(['base', 'fee']);
+    setSupDraft(null);
+    setSupAssigneeId(!isAdmin && currentMarketer?.id ? currentMarketer.id : supervisorList[0]?.id || '');
+    setAdminCustName('');
+    setAdminCustPhone('05');
+    setAdminBookingNotes('');
+    setAdminBookingDeposit(selectedProperty.defaultDeposit || 250);
+    setAdminUpdateCalendarPrice(false);
+    setAdminDepositReceiptFile(null);
+    setAdminReceiptError(null);
+    setAdminSuccessMsg(null);
+    setSupDepositReq(null);
+    setSupContractUrl(null);
+    setSupBookingModalOpen(true);
+  };
+
+  // إدخال حر داخل نافذة حجز المشرف: أي خانتين تُدخل فتُحسب الثالثة (الأساسي + الهامش = الكلي)
+  const computeSupSplit = (field: 'base' | 'fee' | 'total', raw: number) => {
+    const nextOrder: ('base' | 'fee' | 'total')[] = supOrder.includes(field)
+      ? [supOrder.find((f) => f !== field) as 'base' | 'fee' | 'total', field]
+      : [supOrder[1], field];
+    const v = { base: supBasePrice, fee: supMargin, total: supBasePrice + supMargin };
+    const clean = Math.max(0, Number.isFinite(raw) ? raw : 0);
+    let val = clean;
+    const derived = (['base', 'fee', 'total'] as const).find((f) => !nextOrder.includes(f)) as 'base' | 'fee' | 'total';
+    const other = nextOrder[0];
+    if (derived !== 'total') {
+      if (field === 'total') val = Math.max(val, v[other]);
+      else val = Math.min(val, v.total);
+    }
+    v[field] = val;
+    if (derived === 'total') v.total = v.base + v.fee;
+    else if (derived === 'fee') v.fee = v.total - v.base;
+    else v.base = v.total - v.fee;
+    return { base: v.base, fee: v.fee, order: nextOrder, clamped: val !== clean };
+  };
+
+  const commitSupField = (field: 'base' | 'fee' | 'total', raw: number) => {
+    const res = computeSupSplit(field, raw);
+    setSupBasePrice(res.base);
+    setSupMargin(res.fee);
+    setSupOrder(res.order);
+  };
+
+  const supFieldProps = (field: 'base' | 'fee' | 'total') => ({
+    value: supDraft?.k === field ? supDraft.v : field === 'base' ? supBasePrice : field === 'fee' ? supMargin : supBasePrice + supMargin,
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      setSupDraft({ k: field, v: e.target.value });
+      if (e.target.value === '') return;
+      const v = Number(e.target.value);
+      if (!Number.isNaN(v) && !computeSupSplit(field, v).clamped) commitSupField(field, v);
+    },
+    onBlur: () => {
+      if (supDraft?.k === field) {
+        const v = Number(supDraft.v);
+        if (supDraft.v !== '' && !Number.isNaN(v)) commitSupField(field, v);
+        setSupDraft(null);
+      }
+    },
+  });
+
+  // بيانات حجز المشرف المشتركة بين طلب العربون وتأكيد الحجز
+  const buildSupervisorBookingContext = () => {
+    const datesToBook = getSelectedDatesForBooking();
+    const nights = datesToBook.length;
+    const nightly = supBasePrice + supMargin;
+    const total = nightly * nights;
+    const supProfit = supMargin * nights;
+    const assignee = supervisorList.find((m: any) => m.id === supAssigneeId) || (!isAdmin ? currentMarketer : null);
+    const supKey = assignee?.id || currentMarketer?.id || 'admin-supervisor';
+    return { datesToBook, nights, nightly, total, supProfit, assignee, supKey };
+  };
+
+  const validateSupervisorCustomer = (): boolean => {
+    if (!adminCustName.trim()) {
+      setAdminReceiptError('فضلاً أدخل اسم العميل.');
+      return false;
+    }
+    const ph = adminCustPhone.trim();
+    if (ph === '' || ph === '05' || ph.replace(/\D/g, '').length < 9) {
+      setAdminReceiptError('فضلاً أدخل رقم جوال العميل بصيغة صحيحة (مثال: 0551234567).');
+      return false;
+    }
+    return true;
+  };
+
+  // الخطوة 1: طلب عربون (مهلة 15 دقيقة) عبر واتساب
+  const handleRequestSupervisorDeposit = () => {
+    if (!validateSupervisorCustomer()) return;
+    if (!(adminBookingDeposit > 0)) {
+      setAdminReceiptError('فضلاً أدخل مبلغ العربون.');
+      return;
+    }
+    const { datesToBook, nights, total, supKey } = buildSupervisorBookingContext();
+    try {
+      const res = requestDeposit({
+        propertyId: selectedPropertyId,
+        dates: datesToBook,
+        customerName: adminCustName.trim(),
+        customerPhone: adminCustPhone.trim(),
+        depositAmount: adminBookingDeposit,
+        totalPrice: total,
+        nightsCount: nights,
+        marketerId: supKey,
+        commissionRatePercent: 0,
+        bookingType: 'supervisor',
+        isSupervisorBooking: true,
+        sectionId: isEstateSelf ? undefined : activeSectionId !== 'all' ? activeSectionId : undefined,
+        sectionName: isEstateSelf ? estatePartsLabel : undefined,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        baseNightlyTotal: total,
+      });
+      setAdminReceiptError(null);
+      setSupDepositReq({ message: res.message, whatsappUrl: res.whatsappUrl });
+    } catch (err: any) {
+      setAdminReceiptError(err?.message || 'تعذر طلب العربون على هذه الأيام');
+      showBlockedAlert(err?.message || 'تعذر طلب العربون على هذه الأيام');
+    }
+  };
+
+  // الخطوة 2: تأكيد الحجز بعد إرفاق الإيصال
+  const handleConfirmSupervisorBooking = () => {
+    if (!validateSupervisorCustomer()) return;
+    if (!adminDepositReceiptFile) {
+      setAdminReceiptError('أرفق إيصال التحويل أولاً ثم أكّد الحجز.');
+      return;
+    }
+    const { datesToBook, total, supProfit, assignee, supKey } = buildSupervisorBookingContext();
+    try {
+      const res = confirmBookingWithReceipt({
+        propertyId: selectedPropertyId,
+        dates: datesToBook,
+        customerName: adminCustName.trim(),
+        customerPhone: adminCustPhone.trim(),
+        depositPaid: adminBookingDeposit,
+        totalPrice: total,
+        remainingAmount: Math.max(0, total - adminBookingDeposit),
+        insuranceAmount: selectedProperty.insuranceAmount || 500,
+        receiptFileName: adminDepositReceiptFile.name,
+        receiptDataUrl: adminDepositReceiptFile.dataUrl,
+        marketerId: supKey,
+        commissionRatePercent: 0,
+        bookingType: 'supervisor',
+        isSupervisorBooking: true,
+        supervisorId: supKey,
+        supervisorName: assignee?.name || (isAdmin ? 'الإدارة / Supervisor' : currentMarketer?.name || 'Supervisor'),
+        supervisorFee: supProfit,
+        supervisorTotalCredit: supProfit,
+        baseNightlyTotal: total,
+        sectionId: isEstateSelf ? undefined : activeSectionId !== 'all' ? activeSectionId : undefined,
+        sectionName: isEstateSelf ? estatePartsLabel : undefined,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        notes: `🛡️ حجز المشرف (بدون نسبة مسوق): هامش الربح ${supProfit} ر.س لمحفظة المشرف${adminBookingNotes.trim() ? ` | ${adminBookingNotes.trim()}` : ''}`,
+      });
+      setSupContractUrl(res.whatsappContractUrl || null);
+    } catch (err: any) {
+      setAdminReceiptError(err?.message || 'تعذر تأكيد حجز المشرف');
+      showBlockedAlert(err?.message || 'تعذر تأكيد حجز المشرف');
+      return;
+    }
+
+    if (adminUpdateCalendarPrice) {
+      setDateOverridesBulk(selectedPropertyId, datesToBook, { price: supBasePrice + supMargin, adminFee: supMargin }, activeSectionId);
+    }
+
+    setAdminSuccessMsg('✓ تم تأكيد حجز المشرف، وهامش الربح سيُضاف لمحفظة المشرف بعد خروج العميل.');
+  };
+
   useEffect(() => {
+    if (!selectedProperty) return;
     const feeWd = selectedProperty.administrativeFees?.weekday ?? 100;
     const feeWe = selectedProperty.administrativeFees?.weekend ?? 150;
-
-    setAdminFeesInputs({
-      weekday: feeWd,
-      weekend: feeWe,
-      vacation: selectedProperty.administrativeFees?.vacation ?? 150,
-      eid: selectedProperty.administrativeFees?.eid ?? 200,
-      summer: selectedProperty.administrativeFees?.summer ?? 100,
-      customFees: selectedProperty.administrativeFees?.customFees || [],
-    });
 
     const defaultWdTotal = selectedProperty.seasonalPricing?.weekday || selectedProperty.basePriceWeekday || 1200;
     const defaultWeTotal = selectedProperty.seasonalPricing?.weekend || selectedProperty.basePriceWeekend || 1600;
@@ -475,18 +691,15 @@ export const CalendarTab: React.FC = () => {
 
     setFeeWeekendBasePrice(Math.max(0, defaultWeTotal - feeWe));
     setFeeWeekendAdminFee(feeWe);
-  }, [selectedPropertyId, selectedProperty]);
-
-  const activeFeeAmount = useMemo(() => {
-    if (selectedFeeTier === 'weekday') return adminFeesInputs.weekday;
-    if (selectedFeeTier === 'weekend') return adminFeesInputs.weekend;
-    if (selectedFeeTier === 'vacation') return adminFeesInputs.vacation;
-    if (selectedFeeTier === 'eid') return adminFeesInputs.eid;
-    if (selectedFeeTier === 'summer') return adminFeesInputs.summer;
-    const foundCustom = adminFeesInputs.customFees?.find((c) => c.id === selectedFeeTier);
-    if (foundCustom) return foundCustom.amount;
-    return adminFeesInputs.weekday;
-  }, [selectedFeeTier, adminFeesInputs]);
+    // يُعاد التحميل فقط عند تغيّر الأسعار/الرسوم الافتراضية نفسها، لا عند أي تعديل آخر في العقار
+  }, [
+    selectedPropertyId,
+    selectedProperty,
+    selectedProperty?.administrativeFees?.weekday,
+    selectedProperty?.administrativeFees?.weekend,
+    selectedProperty?.seasonalPricing?.weekday,
+    selectedProperty?.seasonalPricing?.weekend,
+  ]);
 
   // Double-booking prevention alert state
   const [blockedAlertMessage, setBlockedAlertMessage] = useState<string | null>(null);
@@ -512,14 +725,14 @@ export const CalendarTab: React.FC = () => {
   );
 
   const activeSection = useMemo(() => {
-    if (!selectedProperty.sections || selectedProperty.sections.length === 0 || activeSectionId === 'all') {
+    if (!selectedProperty?.sections || selectedProperty.sections.length === 0 || activeSectionId === 'all') {
       return null;
     }
     return selectedProperty.sections.find((s) => s.id === activeSectionId) || null;
   }, [selectedProperty, activeSectionId]);
 
   // الوحدة/العقار الذي يضم قسمين فأكثر: يمكن حجز كل قسم منفصلاً أو الكامل (سعره = مجموع أسعار الأقسام)
-  const unitSections = selectedProperty.sections || [];
+  const unitSections = selectedProperty?.sections || [];
   const isMultiSection = unitSections.length >= 2;
   const isWeekendKey = (dk: string) => {
     const w = new Date(`${dk}T00:00:00`).getDay();
@@ -529,13 +742,45 @@ export const CalendarTab: React.FC = () => {
     dateOverrides[`${selectedPropertyId}_${sec.id}_${dk}`]?.price ??
     (isWeekendKey(dk) ? sec.priceWeekend : sec.priceWeekday);
   const isEstateSelf = isLinkedEstate(selectedProperty);
+  // عقار مدمج (المزرعة): اختيار الأجزاء (الكوخ + أقسام الترف) داخل نافذتي حجز المشرف وحجز الإدارة
+  const estateAllParts = useMemo(
+    () => (isEstateSelf && selectedProperty ? getEstateParts(selectedProperty, properties) : []),
+    [isEstateSelf, selectedProperty, properties]
+  );
+  const [selectedPartKeys, setSelectedPartKeys] = useState<string[] | null>(null);
+  useEffect(() => {
+    setSelectedPartKeys(null);
+  }, [selectedPropertyId]);
+  const selectedParts = useMemo(
+    () => estateAllParts.filter((p) => selectedPartKeys === null || selectedPartKeys.includes(partKey(p))),
+    [estateAllParts, selectedPartKeys]
+  );
+  const estatePartsLabel = isEstateSelf && selectedProperty ? describeEstateParts(selectedParts, selectedProperty, properties) : '';
+  // عند تغيير الأجزاء المختارة يتبع السعر الافتراضي مجموع أسعار الأجزاء (يبقى قابلاً للتعديل يدوياً)
+  useEffect(() => {
+    if (!isEstateSelf || selectedPartKeys === null) return;
+    const d = [...selectedDates].sort()[0] || todayStr;
+    const p = getPartsNightPrice(selectedParts, properties, dateOverrides, d);
+    if (supBookingModalOpen) setSupBasePrice(p);
+    if (adminBookingModalOpen) setAdminCustomNightPrice(p);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPartKeys]);
   const wholeNightPrice = (dk: string) =>
-    isEstateSelf
+    isEstateSelf && selectedProperty
       ? getEstateNightPrice(selectedProperty, properties, dateOverrides, dk)
       : unitSections.reduce((sum, sec) => sum + sectionNightPrice(sec, dk), 0);
 
   const getDateBookingConflict = useCallback(
     (dateKey: string) => {
+      if (!selectedProperty) {
+        return {
+          isBooked: false,
+          booking: undefined,
+          bookedPropertyName: '',
+          bookingSource: 'direct' as const,
+          reasonText: '',
+        };
+      }
       const isMerged = selectedProperty.isMergedProperty || selectedProperty.mergedConfig?.isMerged;
       const mergeType = selectedProperty.mergedConfig?.mergeType;
       const linkedIds = selectedProperty.mergedConfig?.linkedPropertyIds || selectedProperty.mergedPropertyIds || [];
@@ -652,23 +897,72 @@ export const CalendarTab: React.FC = () => {
   }, [todayStr, isDateBooked]);
 
   const pendingSectionRef = useRef<string | null>(null);
+  const holdSectionLockPropRef = useRef<string | null>(null);
+  const calendarCardRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollCalendarRef = useRef(false);
 
   useEffect(() => {
+    if (pendingBookingHoldFocus) return;
     if (pendingSectionRef.current) {
       setActiveSectionId(pendingSectionRef.current);
       pendingSectionRef.current = null;
-    } else if (selectedProperty.sections && selectedProperty.sections.length > 0) {
+    } else if (holdSectionLockPropRef.current === selectedPropertyId) {
+      holdSectionLockPropRef.current = null;
+    } else if (selectedProperty?.sections && selectedProperty.sections.length > 0) {
       setActiveSectionId(selectedProperty.sections[0].id);
     } else {
       setActiveSectionId('all');
     }
-  }, [selectedPropertyId]);
+  }, [selectedPropertyId, selectedProperty?.sections, pendingBookingHoldFocus]);
+
+  useEffect(() => {
+    if (!pendingBookingHoldFocus) return;
+    if (pendingBookingHoldFocus.propertyId !== selectedPropertyId) {
+      setSelectedPropertyId(pendingBookingHoldFocus.propertyId);
+      return;
+    }
+    const targetDates = [...(pendingBookingHoldFocus.dates || [])].filter(Boolean).sort();
+    const sections = selectedProperty?.sections || [];
+    let resolvedSectionId = 'all';
+    if (sections.length > 0) {
+      const reqSec = pendingBookingHoldFocus.sectionId;
+      if (reqSec && reqSec !== 'all' && sections.some((s) => s.id === reqSec)) {
+        resolvedSectionId = reqSec;
+      } else if (reqSec === 'all') {
+        resolvedSectionId = 'all';
+      } else {
+        resolvedSectionId = sections[0].id;
+      }
+    }
+    holdSectionLockPropRef.current = selectedPropertyId;
+    setActiveSectionId(resolvedSectionId);
+    if (targetDates.length > 0) {
+      const [yStr, mStr] = targetDates[0].split('-');
+      const yNum = Number(yStr);
+      const mNum = Number(mStr);
+      if (!Number.isNaN(yNum) && !Number.isNaN(mNum) && mNum >= 1 && mNum <= 12) {
+        setYear(yNum);
+        setMonth(mNum - 1);
+      }
+      setSelectedDates(targetDates);
+    }
+    shouldScrollCalendarRef.current = true;
+    setPendingBookingHoldFocus(null);
+  }, [pendingBookingHoldFocus, selectedPropertyId, selectedProperty?.sections, setSelectedPropertyId, setPendingBookingHoldFocus]);
+
+  useEffect(() => {
+    if (!shouldScrollCalendarRef.current) return;
+    shouldScrollCalendarRef.current = false;
+    window.requestAnimationFrame(() => {
+      calendarCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
 
   // عقار مدمج: خيارات (وحدة / قسم / وحدة كاملة)
   const estateParent = useMemo(() => findEstateParent(selectedProperty, properties), [selectedProperty, properties]);
   const estateOptions = useMemo(() => (estateParent ? getEstateOptions(estateParent, properties) : []), [estateParent, properties]);
   const [estateCtx, setEstateCtx] = useState<string | null>(null);
-  const ctxActive = !!(estateCtx && estateParent && estateParent.id === estateCtx && selectedProperty.id !== estateParent.id);
+  const ctxActive = !!(estateCtx && estateParent && estateParent.id === estateCtx && selectedProperty?.id !== estateParent.id);
   const pickEstateOption = (o: { propertyId: string; sectionId: string }) => {
     if (estateParent) setEstateCtx(estateParent.id);
     if (o.propertyId === selectedPropertyId) {
@@ -693,14 +987,7 @@ export const CalendarTab: React.FC = () => {
       const saved = localStorage.getItem('property_calendar_sync_status');
       if (saved) return JSON.parse(saved);
     } catch {}
-    return {
-      'al-taraf': { gathern: true, booking: true, airbnb: false, lastSync: 'منذ 5 دقائق' },
-      'al-baylasan': { gathern: true, booking: false, airbnb: false, lastSync: 'منذ 18 دقيقة' },
-      rans: { gathern: false, booking: false, airbnb: false },
-      alma: { gathern: true, booking: true, airbnb: false, lastSync: 'منذ ساعة' },
-      naya: { gathern: false, booking: false, airbnb: false },
-      hamran: { gathern: false, booking: false, airbnb: false },
-    };
+    return {};
   });
 
   const copyToClipboard = (text: string, key: string) => {
@@ -793,7 +1080,7 @@ export const CalendarTab: React.FC = () => {
       const override = dateOverrides[unitKey] || dateOverrides[`${selectedPropertyId}_${dateKey}`];
       const calculatedBasePrice = activeSection
         ? (isWeekend ? activeSection.priceWeekend : activeSection.priceWeekday)
-        : (isWeekend ? selectedProperty.basePriceWeekend : selectedProperty.basePriceWeekday);
+        : (isWeekend ? (selectedProperty?.basePriceWeekend || 0) : (selectedProperty?.basePriceWeekday || 0));
 
       // القسم: سعره الخاص فقط. الكامل: مجموع أسعار الأقسام. غير ذلك: سعر الوحدة.
       const price = activeSection
@@ -819,7 +1106,7 @@ export const CalendarTab: React.FC = () => {
       if (isPast) {
         // Automatically disabled & closed for all past dates
         status = 'blocked';
-      } else if (!selectedProperty.isPublished || (activeSection && activeSection.isAvailable === false)) {
+      } else if (!selectedProperty?.isPublished || (activeSection && activeSection.isAvailable === false)) {
         status = 'blocked';
       } else if (conflict.isBooked) {
         status = 'booked';
@@ -879,6 +1166,12 @@ export const CalendarTab: React.FC = () => {
     }
 
     setQuickSelectionMode('custom');
+
+    if (!selectionTouched) {
+      setSelectionTouched(true);
+      setSelectedDates([dateKey]);
+      return;
+    }
 
     if (selectMode === 'multi') {
       if (selectedDates.includes(dateKey)) {
@@ -952,7 +1245,7 @@ export const CalendarTab: React.FC = () => {
         const isWk = isWeekendKey(d);
         sum += activeSection
           ? (isWk ? activeSection.priceWeekend : activeSection.priceWeekday)
-          : (isWk ? selectedProperty.basePriceWeekend : selectedProperty.basePriceWeekday);
+          : (isWk ? (selectedProperty?.basePriceWeekend || 0) : (selectedProperty?.basePriceWeekday || 0));
       }
     });
     return sum;
@@ -1002,23 +1295,23 @@ export const CalendarTab: React.FC = () => {
       };
     }
     return {
-      weekday: seasonalInputs.weekday || selectedProperty.seasonalPricing.weekday,
-      weekend: seasonalInputs.weekend || selectedProperty.seasonalPricing.weekend,
-      summer: seasonalInputs.summer || selectedProperty.seasonalPricing.summer,
-      eid: seasonalInputs.eid || selectedProperty.seasonalPricing.eid,
-      vacation: seasonalInputs.vacation || selectedProperty.seasonalPricing.vacation,
+      weekday: seasonalInputs.weekday || selectedProperty?.seasonalPricing?.weekday || 2500,
+      weekend: seasonalInputs.weekend || selectedProperty?.seasonalPricing?.weekend || 3500,
+      summer: seasonalInputs.summer || selectedProperty?.seasonalPricing?.summer || 2800,
+      eid: seasonalInputs.eid || selectedProperty?.seasonalPricing?.eid || 4500,
+      vacation: seasonalInputs.vacation || selectedProperty?.seasonalPricing?.vacation || 3200,
     };
   }, [activeSection, selectedProperty, seasonalInputs]);
 
   // Live Calendar Night Prices automatically retrieved from "نظام تعديل سعر الليلة" (المعروضة بالتقويم)
   const calendarWeekdayPrice = useMemo(() => {
     if (activeSection) return activeSection.priceWeekday;
-    return seasonalPrices.weekday || selectedProperty.seasonalPricing?.weekday || selectedProperty.basePriceWeekday || 1200;
+    return seasonalPrices.weekday || selectedProperty?.seasonalPricing?.weekday || selectedProperty?.basePriceWeekday || 1200;
   }, [activeSection, seasonalPrices.weekday, selectedProperty]);
 
   const calendarWeekendPrice = useMemo(() => {
     if (activeSection) return activeSection.priceWeekend;
-    return seasonalPrices.weekend || selectedProperty.seasonalPricing?.weekend || selectedProperty.basePriceWeekend || 1600;
+    return seasonalPrices.weekend || selectedProperty?.seasonalPricing?.weekend || selectedProperty?.basePriceWeekend || 1600;
   }, [activeSection, seasonalPrices.weekend, selectedProperty]);
 
   // Determine which season tier matches the selected calendar date
@@ -1069,8 +1362,8 @@ export const CalendarTab: React.FC = () => {
       override?.adminFee !== undefined
         ? Math.max(0, Number(override.adminFee))
         : isWk
-        ? selectedProperty.administrativeFees?.weekend ?? 150
-        : selectedProperty.administrativeFees?.weekday ?? 100;
+        ? selectedProperty?.administrativeFees?.weekend ?? 150
+        : selectedProperty?.administrativeFees?.weekday ?? 100;
 
     const resolvedTotal =
       selectedDatePrice !== undefined && selectedDatePrice > 0
@@ -1091,54 +1384,6 @@ export const CalendarTab: React.FC = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDatesSyncKey, selectedPropertyId, activeSectionId, quickSelectionMode]);
-
-  const handleApplyPrice = () => {
-    const validDates = selectedDates.filter((d) => d >= todayStr);
-    if (validDates.length === 0 || !priceInput) return;
-    const numericPrice = Number(priceInput);
-
-    // 1. Update calendar date overrides across all matching keys so the price appears immediately in the calendar table!
-    // If multiple dates are selected (e.g. whole month), apply weekday price to weekdays and weekend price to weekends automatically!
-    // Apply the exact entered price to ALL selected dates directly without mixing or splitting
-    setDateOverridesBulk(
-      selectedPropertyId,
-      validDates,
-      {
-        price: numericPrice,
-        season: selectedDateSeasonTier,
-        adminFee: activeAdminFee,
-      },
-      activeSectionId
-    );
-
-    // 2. Synchronize "أنماط المواسم" with this new price so the two elements are 100% in sync!
-    const updatedSeasons: SeasonalPricing = {
-      ...seasonalInputs,
-      [selectedDateSeasonTier]: numericPrice,
-    };
-    setSeasonalInputs(updatedSeasons);
-    updatePropertySeasonalPricing(selectedPropertyId, updatedSeasons);
-
-    // 3. Keep the base price (owner price) updated: owner base = total night price - admin fee
-    const computedBase = Math.max(0, numericPrice - activeAdminFee);
-    if (selectedDateSeasonTier === 'weekday') {
-      setFeeWeekdayBasePrice(computedBase);
-    } else {
-      setFeeWeekendBasePrice(computedBase);
-    }
-
-    // If viewing a sub-unit, also keep its base price in sync
-    if (activeSection) {
-      if (selectedDateSeasonTier === 'weekday') {
-        updatePropertySection(selectedPropertyId, activeSection.id, { priceWeekday: numericPrice });
-      } else {
-        updatePropertySection(selectedPropertyId, activeSection.id, { priceWeekend: numericPrice });
-      }
-    }
-
-    setSavedPriceSuccess(true);
-    setTimeout(() => setSavedPriceSuccess(false), 2200);
-  };
 
   const handleApplyFeesModelToCalendar = () => {
     let validDates = selectedDates.filter((d) => d >= todayStr);
@@ -1164,80 +1409,45 @@ export const CalendarTab: React.FC = () => {
     // Keep calendar price input synchronized
     setPriceInput(feePricingTab === 'weekend' ? weTotal || wdTotal : wdTotal || weTotal);
 
+    // عند اختيار فترة كاملة (وسط الأسبوع / الويكند / كامل الشهر) يُحفظ السعر والرسوم كقيم افتراضية للعقار أيضًا
+    const saveWd = quickSelectionMode === 'weekday' || quickSelectionMode === 'month';
+    const saveWe = quickSelectionMode === 'weekend' || quickSelectionMode === 'month';
+    if (saveWd || saveWe) {
+      const fees = { ...selectedProperty.administrativeFees };
+      const seasons = { ...selectedProperty.seasonalPricing };
+      if (saveWd) {
+        fees.weekday = Math.max(0, Number(feeWeekdayAdminFee) || 0);
+        seasons.weekday = feeWeekdayTotalPrice;
+        if (activeSection) updatePropertySection(selectedPropertyId, activeSection.id, { priceWeekday: feeWeekdayTotalPrice });
+      }
+      if (saveWe) {
+        fees.weekend = Math.max(0, Number(feeWeekendAdminFee) || 0);
+        seasons.weekend = feeWeekendTotalPrice;
+        if (activeSection) updatePropertySection(selectedPropertyId, activeSection.id, { priceWeekend: feeWeekendTotalPrice });
+      }
+      updatePropertyAdministrativeFees(selectedPropertyId, fees);
+      updatePropertySeasonalPricing(selectedPropertyId, seasons);
+    }
+
     setAppliedAdminFeeSuccess(true);
     setTimeout(() => setAppliedAdminFeeSuccess(false), 2200);
   };
 
-  const handleSaveAdminFees = () => {
-    updatePropertyAdministrativeFees(selectedPropertyId, adminFeesInputs);
-    setSavedAdminFeeSuccess(true);
-    setTimeout(() => setSavedAdminFeeSuccess(false), 2200);
-  };
-
-  const handleApplyAdminFee = (feeOverride?: number) => {
-    const validDates = selectedDates.filter((d) => d >= todayStr);
-    if (validDates.length === 0) return;
-    const feeToApply = feeOverride !== undefined ? feeOverride : activeFeeAmount;
-    setDateOverridesBulk(selectedPropertyId, validDates, { adminFee: Number(feeToApply) }, activeSectionId);
-    setAppliedAdminFeeSuccess(true);
-    setTimeout(() => setAppliedAdminFeeSuccess(false), 2000);
-  };
-
-  const handleAddCustomFee = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!customFeeNameInput.trim()) return;
-    const newFee: CustomFeeItem = {
-      id: `fee-${Date.now()}`,
-      name: customFeeNameInput.trim(),
-      amount: Math.max(0, Number(customFeeAmountInput)),
-    };
-    const updated: AdministrativeFees = {
-      ...adminFeesInputs,
-      customFees: [...(adminFeesInputs.customFees || []), newFee],
-    };
-    setAdminFeesInputs(updated);
-    updatePropertyAdministrativeFees(selectedPropertyId, updated);
-    setSelectedFeeTier(newFee.id);
-    setCustomFeeNameInput('');
-    setCustomFeeAmountInput(50);
-    setIsAddingCustomFee(false);
-  };
-
-  const handleDeleteCustomFee = (feeId: string) => {
-    const updated: AdministrativeFees = {
-      ...adminFeesInputs,
-      customFees: (adminFeesInputs.customFees || []).filter((c) => c.id !== feeId),
-    };
-    setAdminFeesInputs(updated);
-    updatePropertyAdministrativeFees(selectedPropertyId, updated);
-    if (selectedFeeTier === feeId) {
-      setSelectedFeeTier('weekday');
-    }
-  };
-
-  const handleApplySeason = (season: keyof Property['seasonalPricing']) => {
-    const validDates = selectedDates.filter((d) => d >= todayStr);
-    if (validDates.length === 0) return;
-    const seasonPrice = seasonalPrices[season] || seasonalInputs[season] || Number(priceInput);
-
-    // 1. Immediately synchronize the custom price input with the season price
-    setPriceInput(seasonPrice);
-
-    // 2. Set date override in calendar table so it renders immediately
-    setDateOverridesBulk(
-      selectedPropertyId,
-      validDates,
-      {
-        price: seasonPrice,
-        season: String(season),
-      },
-      activeSectionId
+  if (!selectedProperty) {
+    return (
+      <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-3 space-y-4">
+        <section className="lux-card p-5 text-center space-y-3">
+          <p className="text-[16px] font-extrabold">لا توجد عقارات مضافة بعد</p>
+          <p className="kt-note">أضف العقارات والوحدات أولاً لضبط الأسعار والتقويم.</p>
+          <Act
+            tone="ink"
+            label={isAdmin ? 'الانتقال إلى العقار والوحدات' : 'العودة للرئيسية'}
+            onClick={() => setActiveTab(isAdmin ? 'properties' : 'dashboard')}
+          />
+        </section>
+      </div>
     );
-
-    applySeasonalPricingPattern(selectedPropertyId, validDates, season, activeSectionId);
-    setSavedPriceSuccess(true);
-    setTimeout(() => setSavedPriceSuccess(false), 2000);
-  };
+  }
 
   return (
     <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-2 space-y-4">
@@ -1354,18 +1564,7 @@ export const CalendarTab: React.FC = () => {
       />
 
       {/* Calendar Card */}
-      <div className="lux-card p-4 space-y-4">
-        <Seg
-          compact
-          label="حجم التقويم"
-          value={calendarSize}
-          onChange={setCalendarSize}
-          items={[
-            { id: 'compact', label: 'مدمج' },
-            { id: 'normal', label: 'قياسي' },
-            { id: 'large', label: 'كبير' },
-          ]}
-        />
+      <div ref={calendarCardRef} className="lux-card p-4 space-y-4">
         <div className="kt-month">
           <button type="button" onClick={prevMonth} className="kt-nav lx-press" aria-label="الشهر السابق">
             <ChevronRight size={22} strokeWidth={1.8} />
@@ -1390,7 +1589,7 @@ export const CalendarTab: React.FC = () => {
         )}
 
         {/* Days Header */}
-        <div className="grid grid-cols-7 gap-1.5 text-center">
+        <div className="cal-grid text-center">
           {daysAr.map((day, idx) => (
             <div key={idx} className="text-xs font-bold text-slate-500 py-1">
               {day}
@@ -1399,14 +1598,9 @@ export const CalendarTab: React.FC = () => {
         </div>
 
         {/* Calendar Grid */}
-        <div className="grid grid-cols-7 gap-1.5">
+        <div className="cal-grid">
           {daysMatrix.map((item, idx) => {
-            const heightCls =
-              calendarSize === 'compact'
-                ? 'h-13 sm:h-15'
-                : calendarSize === 'large'
-                ? 'h-22 sm:h-26'
-                : 'h-16 sm:h-20';
+            const heightCls = 'cal-cell';
 
             if (!item) {
               return <div key={`empty-${idx}`} className={`${heightCls} rounded-2xl bg-slate-50/50`} />;
@@ -1504,7 +1698,7 @@ export const CalendarTab: React.FC = () => {
                       : 'اليوم محجوز ومؤكد ولا يمكن تكرار الحجز'
                     : undefined
                 }
-                className={`${heightCls} rounded-2xl border p-1 sm:p-1.5 flex flex-col justify-between items-center transition-all relative select-none ${colorClasses} ${todayClasses} ${selectedClasses} ${
+                className={`${heightCls} border flex flex-col justify-between items-center transition-all relative select-none ${colorClasses} ${todayClasses} ${selectedClasses} ${
                   isPast
                     ? 'cursor-not-allowed pointer-events-none'
                     : isConfirmedBooked && !hasCalendarFullAccess
@@ -1519,20 +1713,17 @@ export const CalendarTab: React.FC = () => {
                       : isPast
                       ? 'font-medium text-slate-400 line-through decoration-slate-300'
                       : 'font-bold'
-                  } ${calendarSize === 'large' ? 'text-[17px]' : 'text-[15px]'}`}
+                  } cal-n`}
                 >
                   {dayNum}
                 </span>
 
                 <div className="flex flex-col items-center w-full min-w-0 px-0.5">
                   <span
-                    className={`truncate text-center w-full leading-tight ${
-                      isPast
-                        ? 'text-[12px] font-bold text-slate-400'
-                        : calendarSize === 'large'
-                        ? 'font-mono font-extrabold text-[13px]'
-                        : 'font-mono font-extrabold text-[12px]'
+                    className={`cal-v ${
+                      isPast ? 'font-bold' : 'font-mono font-extrabold'
                     } ${
+
                       isPast
                         ? 'text-slate-400'
                         : isToday
@@ -1576,6 +1767,13 @@ export const CalendarTab: React.FC = () => {
           </div>
         </div>
         <p className="kt-note text-center">الرقم داخل الخانة = سعر الليلة بالريال</p>
+        <Act
+          tone="line"
+          label="مسح التحديد"
+          title="مسح الأيام المحددة"
+          disabled={selectedDates.length === 0}
+          onClick={() => setSelectedDates([])}
+        />
       </div>
 
       {/* لوحة التحكم: الأسعار / الفطور / الإغلاق */}
@@ -1694,80 +1892,22 @@ export const CalendarTab: React.FC = () => {
                           {isWe ? 'الويكند (خميس / جمعة)' : 'وسط الأسبوع (سبت – أربعاء)'}
                         </p>
                         <div className="kt-f3">
-                          <Field label="سعر المالك">
-                            <input
-                              type="number"
-                              min="0"
-                              inputMode="numeric"
-                              value={tierBase}
-                              onChange={(e) => setTierBase(Math.max(0, Number(e.target.value)))}
-                              className="kt-input kt-num"
-                            />
-                          </Field>
-                          <Field label="الرسوم">
-                            <input
-                              type="number"
-                              min="0"
-                              inputMode="numeric"
-                              value={tierFee}
-                              onChange={(e) => setTierFee(Math.max(0, Number(e.target.value)))}
-                              className="kt-input kt-num"
-                              style={{ color: '#B8435E' }}
-                            />
-                          </Field>
-                          <Field label="سعر المسوقين">
-                            <input
-                              type="number"
-                              min="0"
-                              inputMode="numeric"
-                              value={tierTotal}
-                              onChange={(e) => setTierBase(Math.max(0, Number(e.target.value) - tierFee))}
-                              className="kt-input kt-num"
-                              style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }}
-                            />
-                          </Field>
-                        </div>
-                        <p className="kt-note text-center">المالك + الرسوم = سعر المسوقين</p>
+<Field label="السعر الأساسي"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(tier, 'base')} className="kt-input kt-num"  /></Field>
+<Field label="الرسوم"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(tier, 'fee')} className="kt-input kt-num" style={{ color: '#B8435E' }} /></Field>
+<Field label="سعر الليلة الكلي"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(tier, 'total')} className="kt-input kt-num" style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }} /></Field>
+</div>
+<p className="kt-note text-center">السعر الأساسي + هامش الربح = سعر الليلة الكلي</p>
                       </div>
                     );
                   })}
 
                 <div style={feeSelectionIsMixed ? { display: 'none' } : undefined}>
                 <div className="kt-f3">
-                  <Field label="سعر المالك">
-                    <input
-                      type="number"
-                      min="0"
-                      inputMode="numeric"
-                      value={activeBasePrice}
-                      onChange={(e) => handleOwnerBasePriceChange(Number(e.target.value))}
-                      className="kt-input kt-num"
-                    />
-                  </Field>
-                  <Field label="الرسوم">
-                    <input
-                      type="number"
-                      min="0"
-                      inputMode="numeric"
-                      value={activeAdminFee}
-                      onChange={(e) => handleAdminFeeChange(Number(e.target.value))}
-                      className="kt-input kt-num"
-                      style={{ color: '#B8435E' }}
-                    />
-                  </Field>
-                  <Field label="سعر المسوقين">
-                    <input
-                      type="number"
-                      min="0"
-                      inputMode="numeric"
-                      value={activeTotalPrice}
-                      onChange={(e) => handleNightPriceChange(Number(e.target.value))}
-                      className="kt-input kt-num"
-                      style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }}
-                    />
-                  </Field>
-                </div>
-                <p className="kt-note text-center">المالك + الرسوم = سعر المسوقين</p>
+<Field label="السعر الأساسي"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(feePricingTab, 'base')} className="kt-input kt-num"  /></Field>
+<Field label="الرسوم"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(feePricingTab, 'fee')} className="kt-input kt-num" style={{ color: '#B8435E' }} /></Field>
+<Field label="سعر الليلة الكلي"><input type="number" min="0" inputMode="numeric" {...feeFieldProps(feePricingTab, 'total')} className="kt-input kt-num" style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }} /></Field>
+</div>
+<p className="kt-note text-center">السعر الأساسي + هامش الربح = سعر الليلة الكلي</p>
 
                 {/* صافي العقار للحالتين (5% و 7%) */}
                 <Stats cols={2}>
@@ -1793,138 +1933,118 @@ export const CalendarTab: React.FC = () => {
                   title="تطبيق السعر الإجمالي والرسوم على الأيام المحددة"
                   onClick={handleApplyFeesModelToCalendar}
                 />
+                <p className="kt-note text-center">
+                  {quickSelectionMode === 'custom'
+                    ? 'الأيام المحددة يدويًا: يُطبَّق السعر والرسوم عليها فقط.'
+                    : `يُحفظ أيضًا كسعر ورسوم افتراضية لـ${
+                        quickSelectionMode === 'weekday' ? 'وسط الأسبوع' : quickSelectionMode === 'weekend' ? 'الويكند' : 'وسط الأسبوع والويكند'
+                      }.`}
+                </p>
               </>
             )}
-
-            {/* حجز الإدارة المباشر */}
-            <Act
-              tone="ink"
-              icon={Crown}
-              label={`حجز الإدارة · ${priceInput || activeTotalPrice} ر.س`}
-              title="حجز الإدارة (سعر مباشر مخصص)"
-              onClick={handleOpenAdminBookingModal}
-            />
-
-            <Acts cols={2}>
-              <Act
-                tone="soft"
-                icon={RefreshCw}
-                label="مزامنة السعر"
-                title={`مزامنة الإجمالي من سعر التقويم (${activeTotalPrice})`}
-                onClick={handleSyncFromCalendarPrice}
-              />
-              <Act tone="soft" icon={Receipt} label="جدول الرسوم" title="جدول معاملات الرسوم" onClick={() => setAdminFeesLedgerOpen(true)} />
-            </Acts>
+            {/* حجز الإدارة وحجز المشرف انتقلا إلى صفحة الحجوزات (بحسب الصلاحيات) */}
           </div>
         )}
 
-        {/* مواسم التسعير المخصصة */}
-        {hasCalendarFullAccess && <CustomPricingSection />}
-
-        {/* وجبة الإفطار */}
+        {/* وجبة الإفطار — إدخال مبلغ الإفطار وأوقاته (يُفعَّل توفره من صفحة العقارات) */}
         <div className="kt-sub">
           <Head title="وجبة الإفطار" icon={Utensils} tone="sand" />
-          <Seg
-            compact
-            label="توفر الإفطار في هذا العقار"
-            value={breakfastInputs.enabled ? 'on' : 'off'}
-            onChange={(v) => setBreakfastInputs((prev) => ({ ...prev, enabled: v === 'on' }))}
-            items={[
-              { id: 'on', label: 'يوجد فطور' },
-              { id: 'off', label: 'لا يوجد' },
-            ]}
-          />
 
-          {breakfastInputs.enabled ? (
-            <>
-              <Infos cols={1}>
-                <Info
-                  hi
-                  label="الموسم المحدد للتطبيق"
-                  value={`${
-                    { weekday: 'وسط الأسبوع', weekend: 'الويكند', vacation: 'الإجازات', eid: 'الأعياد', summer: 'الصيف' }[
-                      selectedBreakfastTier
-                    ]
-                  } — ${activeBreakfastAmount} ر.س`}
-                />
-              </Infos>
-
-              <div className="kt-g2">
-                <Rate
-                  label="وسط الأسبوع"
-                  value={breakfastInputs.weekday}
-                  selected={selectedBreakfastTier === 'weekday'}
-                  onSelect={() => setSelectedBreakfastTier('weekday')}
-                  onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, weekday: n }))}
-                />
-                <Rate
-                  label="الويكند"
-                  value={breakfastInputs.weekend}
-                  selected={selectedBreakfastTier === 'weekend'}
-                  onSelect={() => setSelectedBreakfastTier('weekend')}
-                  onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, weekend: n }))}
-                />
-                <Rate
-                  label="الإجازات"
-                  value={breakfastInputs.vacation}
-                  selected={selectedBreakfastTier === 'vacation'}
-                  onSelect={() => setSelectedBreakfastTier('vacation')}
-                  onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, vacation: n }))}
-                />
-                <Rate
-                  label="الأعياد"
-                  value={breakfastInputs.eid}
-                  selected={selectedBreakfastTier === 'eid'}
-                  onSelect={() => setSelectedBreakfastTier('eid')}
-                  onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, eid: n }))}
-                />
-                <Rate
-                  label="الصيف"
-                  value={breakfastInputs.summer}
-                  selected={selectedBreakfastTier === 'summer'}
-                  onSelect={() => setSelectedBreakfastTier('summer')}
-                  onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, summer: n }))}
-                />
-              </div>
-
-              <Act
-                tone="gold"
-                icon={Utensils}
-                label={
-                  appliedBreakfastDatesSuccess
-                    ? 'تم التطبيق ✓'
-                    : selectedDates.length > 0
-                    ? `تطبيق على ${selectedDates.length} ليلة`
-                    : 'حدد أيامًا من التقويم'
-                }
-                title={`تطبيق سعر الإفطار المحدد (${activeBreakfastAmount} ر.س) على التواريخ المحددة بالتقويم`}
-                disabled={selectedDates.length === 0}
-                onClick={handleApplyBreakfastToDates}
-              />
-              <p className="kt-note text-center">
-                {selectedDates.length > 0
-                  ? `قيمة الإفطار المخصومة لو أُلغي: ${activeBreakfastAmount * selectedDates.length} ر.س`
-                  : 'حدد تواريخ من التقويم لتطبيق سعر الإفطار عليها'}
-              </p>
-            </>
-          ) : (
-            /* في حال تم اختيار لا يوجد فطور */
-            <div className="kt-warn p-3.5 space-y-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <AlertCircle className="w-5 h-5 text-[#D9932B] shrink-0" />
-                <span className="flex-1 min-w-0 text-[14px] font-extrabold text-[#5C3A00]">العقار بدون إفطار</span>
-              </div>
-              <p className="kt-note">سعر الحجز للإقامة فقط، دون احتساب أو خصم للإفطار.</p>
-              {selectedDates.length > 0 && (
-                <Act
-                  tone="garnS"
-                  label={appliedBreakfastDatesSuccess ? 'تم الإلغاء ✓' : `إلغاء الإفطار على ${selectedDates.length} ليلة`}
-                  title="تأكيد إلغاء الإفطار على التواريخ المحددة بالتقويم"
-                  onClick={handleApplyBreakfastToDates}
-                />
-              )}
-            </div>
+          {!selectedProperty.hasBreakfast && !(selectedProperty.sections || []).some((s) => s.hasBreakfast) && (
+            <p className="kt-note">
+              تفعيل «يوجد فطور / لا يوجد» لهذا العقار يتم من صفحة «العقارات» بجانب خدمات التنسيق، ويمكنك ضبط مبلغ الإفطار هنا في أي وقت.
+            </p>
           )}
+
+          <Infos cols={1}>
+            <Info
+              hi
+              label="الموسم المحدد للتطبيق"
+              value={`${
+                { weekday: 'وسط الأسبوع', weekend: 'الويكند', vacation: 'الإجازات', eid: 'الأعياد', summer: 'الصيف' }[
+                  selectedBreakfastTier
+                ]
+              } — ${activeBreakfastAmount} ر.س`}
+            />
+          </Infos>
+
+          <Field label="وقت تقديم الفطور" hint="يُكتب هنا مرة واحدة، ويظهر في العقد وقوالب الرسائل ولوحة المتابعة">
+            <input
+              type="text"
+              className="kt-input"
+              value={breakfastTimeInput}
+              onChange={(e) => setBreakfastTimeInput(e.target.value)}
+              onBlur={saveBreakfastTime}
+              placeholder="مثال: من 8:00 إلى 10:00 صباحاً"
+            />
+          </Field>
+
+          <div className="kt-g2">
+            <Rate
+              label="وسط الأسبوع"
+              value={breakfastInputs.weekday}
+              selected={selectedBreakfastTier === 'weekday'}
+              onSelect={() => setSelectedBreakfastTier('weekday')}
+              onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, weekday: n }))}
+            />
+            <Rate
+              label="الويكند"
+              value={breakfastInputs.weekend}
+              selected={selectedBreakfastTier === 'weekend'}
+              onSelect={() => setSelectedBreakfastTier('weekend')}
+              onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, weekend: n }))}
+            />
+            <Rate
+              label="الإجازات"
+              value={breakfastInputs.vacation}
+              selected={selectedBreakfastTier === 'vacation'}
+              onSelect={() => setSelectedBreakfastTier('vacation')}
+              onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, vacation: n }))}
+            />
+            <Rate
+              label="الأعياد"
+              value={breakfastInputs.eid}
+              selected={selectedBreakfastTier === 'eid'}
+              onSelect={() => setSelectedBreakfastTier('eid')}
+              onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, eid: n }))}
+            />
+            <Rate
+              label="الصيف"
+              value={breakfastInputs.summer}
+              selected={selectedBreakfastTier === 'summer'}
+              onSelect={() => setSelectedBreakfastTier('summer')}
+              onChange={(n) => setBreakfastInputs((prev) => ({ ...prev, summer: n }))}
+            />
+          </div>
+
+          <Acts cols={2}>
+            <Act
+              tone="gold"
+              icon={Utensils}
+              label={
+                appliedBreakfastDatesSuccess
+                  ? 'تم التطبيق ✓'
+                  : selectedDates.length > 0
+                  ? `تطبيق على ${selectedDates.length} ليلة`
+                  : 'حدد أيامًا من التقويم'
+              }
+              title={`تطبيق سعر الإفطار المحدد (${activeBreakfastAmount} ر.س) على التواريخ المحددة بالتقويم`}
+              disabled={selectedDates.length === 0}
+              onClick={handleApplyBreakfastToDates}
+            />
+            <Act
+              tone="jadeS"
+              icon={Check}
+              label={savedBreakfastSuccess ? 'تم الحفظ ✓' : 'حفظ مبلغ الإفطار'}
+              title="حفظ مبالغ الإفطار الافتراضية للمواسم"
+              onClick={handleSaveBreakfastPricing}
+            />
+          </Acts>
+          <p className="kt-note text-center">
+            {selectedDates.length > 0
+              ? `قيمة الإفطار المخصومة لو أُلغي: ${activeBreakfastAmount * selectedDates.length} ر.س`
+              : 'حدد تواريخ من التقويم لتطبيق سعر الإفطار عليها، أو اضغط حفظ مبلغ الإفطار لاعتماده للمواسم'}
+          </p>
         </div>
 
         {/* إغلاق / فتح العقار كامل */}
@@ -2028,17 +2148,7 @@ export const CalendarTab: React.FC = () => {
                   ? 'اختر تاريخ اليوم أو تاريخًا قادمًا.'
                   : `${activeSection ? `${activeSection.name} · ` : ''}يُطلب العربون خلال 15 دقيقة من صفحة الحجوزات.`}
               </p>
-
-              {/* زر سريع للإدارة: حجز الإدارة */}
-              {hasCalendarFullAccess && !hasBooked && !isPastStart && (
-                <Act
-                  tone="soft"
-                  icon={Crown}
-                  label="حجز الإدارة"
-                  title="حجز الإدارة (سعر مباشر مخصص)"
-                  onClick={handleOpenAdminBookingModal}
-                />
-              )}
+              {/* حجز الإدارة وحجز المشرف انتقلا إلى صفحة الحجوزات (بحسب الصلاحيات) */}
             </div>
           );
         })()}
@@ -2229,6 +2339,20 @@ export const CalendarTab: React.FC = () => {
               />
             </Infos>
 
+            {isEstateSelf && (
+              <EstateBookingBuilder
+                estate={selectedProperty}
+                units={(selectedProperty.mergedConfig?.linkedPropertyIds || selectedProperty.mergedPropertyIds || [])
+                  .map((id: string) => properties.find((x) => x.id === id))
+                  .filter(Boolean) as typeof properties}
+                allParts={estateAllParts}
+                selectedParts={selectedParts}
+                onChange={setSelectedPartKeys}
+                summary={estatePartsLabel}
+                priceText={`ليلة ${datesToBook[0].slice(5)}: ${getPartsNightPrice(selectedParts, properties, dateOverrides, datesToBook[0])} ر.س`}
+              />
+            )}
+
             <Field label="سعر الليلة (ر.س)" hint="تعديل مباشر">
               <input
                 type="number"
@@ -2342,11 +2466,161 @@ export const CalendarTab: React.FC = () => {
         );
       })()}
 
-      {/* Administrative Fees Financial Ledger Modal */}
-      <AdministrativeFeesLedgerModal
-        isOpen={adminFeesLedgerOpen}
-        onClose={() => setAdminFeesLedgerOpen(false)}
-      />
+      {/* حجز المشرف: هامش الربح لمحفظة المشرف بدون نسبة مسوق */}
+      {supBookingModalOpen && (() => {
+        const datesToBook = getSelectedDatesForBooking();
+        const nights = datesToBook.length;
+        const grandTotal = (supBasePrice + supMargin) * nights;
+        const ownerTotal = supBasePrice * nights;
+        const supProfit = supMargin * nights;
+
+        return (
+          <Sheet
+            wide
+            lockBackdrop
+            title="حجز المشرف"
+            icon={Wallet}
+            tone="sand"
+            onClose={() => setSupBookingModalOpen(false)}
+            footer={
+              <Acts cols={2}>
+                <Act tone={adminDepositReceiptFile ? 'ink' : 'line'} icon={Wallet} label="تأكيد الحجز" title="تأكيد حجز المشرف بعد إرفاق الإيصال" onClick={handleConfirmSupervisorBooking} />
+                <Act tone="line" label={adminSuccessMsg ? 'إغلاق' : 'إلغاء'} onClick={() => setSupBookingModalOpen(false)} />
+              </Acts>
+            }
+          >
+            <Infos cols={2}>
+              <Info label="العقار" value={selectedProperty.name} />
+              <Info label="المدة" value={nightsText(nights)} />
+              <Info wide ltr label="التاريخ" value={`${datesToBook[0]}${nights > 1 ? ` ← ${datesToBook[datesToBook.length - 1]}` : ''}`} />
+            </Infos>
+
+            {isEstateSelf && (
+              <EstateBookingBuilder
+                estate={selectedProperty}
+                units={(selectedProperty.mergedConfig?.linkedPropertyIds || selectedProperty.mergedPropertyIds || [])
+                  .map((id: string) => properties.find((x) => x.id === id))
+                  .filter(Boolean) as typeof properties}
+                allParts={estateAllParts}
+                selectedParts={selectedParts}
+                onChange={setSelectedPartKeys}
+                summary={estatePartsLabel}
+                priceText={`ليلة ${datesToBook[0].slice(5)}: ${getPartsNightPrice(selectedParts, properties, dateOverrides, datesToBook[0])} ر.س`}
+              />
+            )}
+
+            <Field label="المشرف (صاحب المحفظة)">
+              <select className="kt-input" value={supAssigneeId} onChange={(e) => setSupAssigneeId(e.target.value)} disabled={!isAdmin && !!currentMarketer?.id}>
+                {supervisorList.length === 0 && <option value="">الإدارة</option>}
+                {supervisorList.map((m: any) => (
+                  <option key={m.id} value={m.id}>{m.name}</option>
+                ))}
+              </select>
+            </Field>
+
+            <div className="kt-f3">
+              <Field label="السعر الأساسي">
+                <input type="number" min="0" inputMode="numeric" className="kt-input kt-num" {...supFieldProps('base')} />
+              </Field>
+              <Field label="هامش الربح">
+                <input type="number" min="0" inputMode="numeric" className="kt-input kt-num" style={{ color: '#B8435E' }} {...supFieldProps('fee')} />
+              </Field>
+              <Field label="سعر الليلة الكلي">
+                <input
+                  type="number"
+                  min="0"
+                  inputMode="numeric"
+                  className="kt-input kt-num"
+                  style={{ background: '#E9F7F2', color: '#0E5A49', boxShadow: 'inset 0 0 0 1px rgba(46,158,134,.55)' }}
+                  {...supFieldProps('total')}
+                />
+              </Field>
+            </div>
+            <p className="kt-note text-center">السعر الأساسي + هامش الربح = سعر الليلة الكلي</p>
+
+            <div className="kt-sub">
+              <p className="kt-sub-t">ملخص الحجز</p>
+              <Infos cols={2}>
+                <Info label="إجمالي النزيل" value={`${grandTotal.toLocaleString('en-US')} ر.س`} />
+                <Info hi label="صافي العقار" value={`${ownerTotal.toLocaleString('en-US')} ر.س`} />
+                <Info label="ربح المشرف (محفظته)" value={`${supProfit.toLocaleString('en-US')} ر.س`} />
+                <Info label="نسبة المسوق" value="بدون 0%" />
+              </Infos>
+            </div>
+
+            <div className="kt-fields">
+              <Field label="اسم العميل" className="kt-wide">
+                <input type="text" className="kt-input" placeholder="اسم العميل" value={adminCustName} onChange={(e) => setAdminCustName(e.target.value)} />
+              </Field>
+              <Field label="الجوال">
+                <input type="tel" dir="ltr" className="kt-input kt-num" placeholder="05xxxxxxxx" value={adminCustPhone} onChange={(e) => setAdminCustPhone(e.target.value)} />
+              </Field>
+              <Field label="العربون (ر.س)">
+                <input type="number" min="0" className="kt-input kt-num" value={adminBookingDeposit} onChange={(e) => setAdminBookingDeposit(Math.max(0, Number(e.target.value)))} />
+              </Field>
+              <Field label="ملاحظات" hint="اختياري" className="kt-wide">
+                <input type="text" className="kt-input" value={adminBookingNotes} onChange={(e) => setAdminBookingNotes(e.target.value)} />
+              </Field>
+            </div>
+
+            <Act
+              tone="soft"
+              icon={Phone}
+              label={supDepositReq ? 'إعادة طلب العربون' : 'طلب عربون (مهلة 15 دقيقة)'}
+              title="إرسال طلب العربون للعميل عبر واتساب وتعليق الأيام"
+              onClick={handleRequestSupervisorDeposit}
+            />
+            {supDepositReq && (
+              <div className="kt-sub space-y-2">
+                <p className="kt-sub-t">تم تعليق الأيام وإنشاء طلب العربون</p>
+                <Act tone="soft" icon={ExternalLink} label="فتح واتساب وإرسال الطلب" onClick={() => window.open(supDepositReq.whatsappUrl, '_blank')} />
+                <p className="kt-note">بعد تحويل العميل للعربون أرفق الإيصال أدناه ثم اضغط «تأكيد الحجز».</p>
+              </div>
+            )}
+
+            <div className="kt-field">
+              <span className="kt-field-h">
+                <span>إيصال التحويل</span>
+                <em>اختياري</em>
+              </span>
+              <FilePick
+                name={adminDepositReceiptFile?.name}
+                placeholder="اختيار صورة أو PDF"
+                error={adminReceiptError}
+                onClear={() => setAdminDepositReceiptFile(null)}
+                onPick={async (file) => {
+                  setAdminReceiptError(null);
+                  if (!file) return;
+                  try {
+                    const prepared = await prepareReceiptFileForAppStorage(file);
+                    setAdminDepositReceiptFile(prepared);
+                  } catch (err: any) {
+                    setAdminReceiptError(err?.message || 'تعذر تجهيز ملف الإيصال.');
+                  }
+                }}
+              />
+            </div>
+
+            <Row
+              title="تحديث أسعار التقويم"
+              sub={`للأيام المحددة إلى ${supBasePrice + supMargin} ر.س`}
+              end={<Switch on={adminUpdateCalendarPrice} onChange={setAdminUpdateCalendarPrice} label="تحديث سعر هذه الأيام في جدول التقويم" />}
+            />
+
+            {adminSuccessMsg && (
+              <div className="kt-ok" role="status">
+                <span className="flex items-center gap-2 text-[14px] font-extrabold" style={{ color: '#0e5a49' }}>
+                  <CheckCircle2 size={20} strokeWidth={1.8} className="shrink-0" />
+                  <span>{adminSuccessMsg}</span>
+                </span>
+              </div>
+            )}
+            {supContractUrl && adminSuccessMsg && (
+              <Act tone="soft" icon={ExternalLink} label="إرسال العقد للعميل عبر واتساب" onClick={() => window.open(supContractUrl, '_blank')} />
+            )}
+          </Sheet>
+        );
+      })()}
     </div>
   );
 };

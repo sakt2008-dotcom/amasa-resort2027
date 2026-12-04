@@ -488,6 +488,10 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
     if (defaultTrueKeys.includes(key)) {
       return perms?.[key] !== false;
     }
+    // المشرف يرى زري الحجز الخاصين افتراضياً ما لم يُغلقهما المدير
+    if ((key === 'canUseSupervisorBooking' || key === 'canUseAdminBooking') && currentMarketer?.isSupervisor) {
+      return perms?.[key] !== false;
+    }
     return !!perms?.[key];
   };
 
@@ -638,6 +642,8 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
     { key: 'canApprovePayouts', title: 'اعتماد وصرف العمولات', description: 'اعتماد أو رفض الصرف', icon: Wallet },
     { key: 'canViewAdminFeesLedger', title: 'جدول الرسوم الإدارية', description: 'كشف الرسوم التفصيلي', icon: Receipt },
     { key: 'canManageExpenses', title: 'إدارة المصروفات', description: 'إضافة وحذف المصاريف', icon: DollarSign },
+    { key: 'canUseSupervisorBooking', title: 'زر حجز المشرف', description: 'إظهار حجز المشرف في صفحة الحجوزات', icon: ShieldCheck },
+    { key: 'canUseAdminBooking', title: 'زر حجز الإدارة', description: 'إظهار حجز الإدارة في صفحة الحجوزات', icon: Briefcase },
     { key: 'canManageMarketers', title: 'إدارة المسوقين', description: 'إضافة وتعديل وحذف المسوقين', icon: UserPlus },
     { key: 'canManageCoordinators', title: 'إدارة المنسقات', description: 'تعديل وحذف المنسقات', icon: Users },
     { key: 'canManageTemplates', title: 'قوالب الرسائل', description: 'تعديل قوالب الواتساب', icon: FileText },
@@ -672,13 +678,13 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
       <Seg
         label="أقسام المسوقين"
         value={activeSubTab}
-        onChange={setActiveSubTab}
+        onChange={(id) => setActiveSubTab(id as MarketerSubTab)}
         items={
           canManageMarketerProfiles
             ? [
                 { id: 'profile', label: 'الملف', icon: Briefcase },
                 { id: 'financials', label: 'المالية', icon: Wallet },
-                { id: 'permissions', label: 'الصلاحيات', icon: Shield },
+                ...(isAdmin ? [{ id: 'permissions', label: 'الصلاحيات', icon: Shield }] : []),
               ]
             : [
                 { id: 'profile', label: 'ملفي', icon: Briefcase },
@@ -1293,7 +1299,7 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
                 />
-                {currentMarketer.isSupervisor && (
+                {false && currentMarketer.isSupervisor && (
                   <Act
                     tone={currentMarketer.permissions?.canViewSupervisor ? 'jadeS' : 'line'}
                     icon={Eye}
@@ -1328,7 +1334,7 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
       )}
 
       {/* ═════════ الصلاحيات ═════════ */}
-      {activeSubTab === 'permissions' && canManageMarketerProfiles && currentMarketer && (
+      {activeSubTab === 'permissions' && isAdmin && canManageMarketerProfiles && currentMarketer && (
         <div className="space-y-4">
           <section className="lux-card p-4 space-y-3">
             <Head
@@ -1486,7 +1492,13 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
           {/* الإدارة: ترقية الحساب إلى إدارة */}
           {isAdmin &&
             (() => {
-              const acc = userAccounts.find((a) => a.marketerId === currentMarketer.id || a.id === currentMarketer.id);
+              const mEmail = (currentMarketer.email || '').trim().toLowerCase();
+              const acc = userAccounts.find(
+                (a) =>
+                  a.marketerId === currentMarketer.id ||
+                  a.id === currentMarketer.id ||
+                  (mEmail && a.email?.trim().toLowerCase() === mEmail)
+              );
               const isCurrentlyAdmin = acc?.role === 'admin';
               const nextRole: UserRole = isCurrentlyAdmin ? 'marketer' : 'admin';
 
@@ -1554,7 +1566,7 @@ export const MarketersTab: React.FC<MarketersTabProps> = ({ embedded = false, on
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
                 />
-                {currentMarketer.isSupervisor && (
+                {false && currentMarketer.isSupervisor && (
                   <Act
                     tone={currentMarketer.permissions?.canViewSupervisor ? 'jadeS' : 'line'}
                     icon={Eye}

@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { PartyPopper, Sparkles, Phone, MessageCircle, CheckCircle2, Plus, Send, X, Layers } from 'lucide-react';
-import { INITIAL_COORDINATORS, INITIAL_COORDINATION_TASKS } from '../../data/mock';
 import { Coordinator, CoordinationTask } from '../../types';
 import { useApp } from '../../context/AppContext';
 import { buildCustomerWhatsappUrl, openExternalUrlSafely } from '../../lib/customerLinks';
@@ -18,85 +17,64 @@ export const HamranCoordinatorsCard: React.FC<HamranCoordinatorsCardProps> = ({
   activeSectionName,
   onOpenBookingWithCoord,
 }) => {
-  const { coordinators } = useApp();
+  const { coordinators, coordinatorServices } = useApp();
 
   const [selectedPackage, setSelectedPackage] = useState<string | null>(null);
   const [requestModalOpen, setRequestModalOpen] = useState(false);
-  const [selectedCoord, setSelectedCoord] = useState<Coordinator>(coordinators[0] || INITIAL_COORDINATORS[0]);
+  const [selectedCoord, setSelectedCoord] = useState<Coordinator | null>(coordinators[0] || null);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('05');
   const [serviceDate, setServiceDate] = useState(() => localTodayStr());
-  const [packageType, setPackageType] = useState('باقة كوشة وضيافة ملكية VIP');
+  const [packageType, setPackageType] = useState(coordinatorServices[0]?.title || 'تنسيق وتجهيز مخصص حسب رغبة العميل');
   const [notes, setNotes] = useState('');
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
-  const packages = [
-    {
-      id: 'pkg-1',
-      title: 'باقة كوشة وضيافة ملكية VIP',
-      price: 1500,
-      description: 'كوشة ورد طبيعي منسق بألوان الموف والأبيض، طاولة ضيافة فخمة ومباخر عود فاخرة.',
-      suitableFor: 'وحدة الما ووحدة نايا',
-      coordinator: coordinators[0]?.name || 'منى الحربي',
-    },
-    {
-      id: 'pkg-2',
-      title: 'باقة تزيين مسبح وإضاءة بالونات',
-      price: 1200,
-      description: 'بالونات هيليوم فاخرة محيطة بالمسبح، شعلات ليزر مضيئة، وكيكة مناسبة مخصصة.',
-      suitableFor: 'المسبح الفيروزي في الما ونايا',
-      coordinator: coordinators[1]?.name || 'لمى السبيعي',
-    },
-    {
-      id: 'pkg-3',
-      title: 'باقة استقبال عرسان خاصة',
-      price: 950,
-      description: 'مسار ورد جوري أحمر، شموع إلكترونية آمنة، وضيافة شوكولاتة باتشي فاخرة.',
-      suitableFor: 'غرفة النوم الماستر وجلسة الاستجمام',
-      coordinator: coordinators[1]?.name || 'لمى السبيعي',
-    },
-    {
-      id: 'pkg-4',
-      title: 'باقة ضيافة نجدية وقهوة وشاي',
-      price: 800,
-      description: 'طاولة خشبية نجدية، دلال قهوة شقراء، تمور فاخرة محشية، ومكسرات محمصة.',
-      suitableFor: 'صالة الضيافة والمجلس العائلي',
-      coordinator: coordinators[2]?.name || 'شهد التميمي',
-    },
-  ];
+  if (coordinators.length === 0) {
+    return null;
+  }
 
-  const currentUnitLabel = activeSectionName || 'شاليه واستراحة حمران (الما ونايا)';
+  const activeCoord = selectedCoord && coordinators.some((c) => c.id === selectedCoord.id) ? selectedCoord : coordinators[0];
+  const packages = coordinatorServices.map((srv) => ({
+    id: srv.id,
+    title: srv.title,
+    price: srv.price,
+    description: srv.description || '',
+    suitableFor: propertyName,
+    coordinator: srv.coordinatorName || coordinators[0]?.name || '',
+  }));
+
+  const currentUnitLabel = activeSectionName || propertyName;
 
   const handleSendRequest = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerName.trim() || !customerPhone.trim()) return;
+    if (!customerName.trim() || !customerPhone.trim() || !activeCoord) return;
 
     const newTask: CoordinationTask = {
       id: `ct-${Date.now()}`,
-      bookingCode: `BK-HAMRAN-${Math.floor(100 + Math.random() * 900)}`,
+      bookingCode: `BK-COORD-${Math.floor(100 + Math.random() * 900)}`,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
-      propertyName: `حمران (${currentUnitLabel})`,
+      propertyName: `${propertyName} (${currentUnitLabel})`,
       date: serviceDate,
       serviceTitle: packageType,
-      serviceDetails: notes.trim() || `طلب تنسيق خاص لشاليه ${currentUnitLabel}`,
-      coordinatorId: selectedCoord.id,
-      coordinatorName: selectedCoord.name,
-      coordinatorPhone: selectedCoord.phone,
+      serviceDetails: notes.trim() || `طلب تنسيق خاص لـ ${currentUnitLabel}`,
+      coordinatorId: activeCoord.id,
+      coordinatorName: activeCoord.name,
+      coordinatorPhone: activeCoord.phone,
       status: 'in_progress',
-      price: packages.find((p) => p.title === packageType)?.price || 1000,
+      price: packages.find((p) => p.title === packageType)?.price || 0,
     };
 
     try {
       const existing = localStorage.getItem('amasa_coordination_tasks');
-      const parsed = existing ? JSON.parse(existing) : INITIAL_COORDINATION_TASKS;
+      const parsed = existing ? JSON.parse(existing) : [];
       localStorage.setItem('amasa_coordination_tasks', JSON.stringify([newTask, ...parsed]));
     } catch {}
 
-    const whatsappMsg = `السلام عليكم أختي ${selectedCoord.name}، لدينا طلب تنسيق جديد في شاليه حمران (${currentUnitLabel}):\n- الخدمة: ${packageType}\n- العميل: ${customerName}\n- الجوال: ${customerPhone}\n- التاريخ: ${serviceDate}\n${notes ? `- ملاحظات: ${notes}` : ''}`;
-    const whatsappUrl = buildCustomerWhatsappUrl(selectedCoord.phone, whatsappMsg);
+    const whatsappMsg = `السلام عليكم أختي ${activeCoord.name}، لدينا طلب تنسيق جديد في ${propertyName} (${currentUnitLabel}):\n- الخدمة: ${packageType}\n- العميل: ${customerName}\n- الجوال: ${customerPhone}\n- التاريخ: ${serviceDate}\n${notes ? `- ملاحظات: ${notes}` : ''}`;
+    const whatsappUrl = buildCustomerWhatsappUrl(activeCoord.phone, whatsappMsg);
 
-    setSuccessToast(`تم إرسال طلب التنسيق للمنسقة (${selectedCoord.name}) بنجاح!`);
+    setSuccessToast(`تم إرسال طلب التنسيق للمنسقة (${activeCoord.name}) بنجاح!`);
     setRequestModalOpen(false);
     setCustomerName('');
     setNotes('');
@@ -219,7 +197,7 @@ export const HamranCoordinatorsCard: React.FC<HamranCoordinatorsCardProps> = ({
             {pkgNote && <p className="kt-note kt-wide">{pkgNote}</p>}
             <Field label="المنسقة *" className="kt-wide">
               <select
-                value={selectedCoord.id}
+                value={activeCoord.id}
                 onChange={(e) => {
                   const c = coordinators.find((coord) => coord.id === e.target.value) || coordinators[0];
                   setSelectedCoord(c);

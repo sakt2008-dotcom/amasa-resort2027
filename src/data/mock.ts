@@ -516,7 +516,7 @@ export const INITIAL_PROPERTIES: Property[] = [
 export const MAZRAA_ESTATE: Property = {
   id: 'al-mazraa',
   name: 'المزرعة',
-  code: '#83825',
+  code: '#83826',
   subUnitsCount: 3,
   subtitle: 'عقار المزرعة الكامل (يشمل الترف بقسميه + كوخ البيلسان)',
   location: 'الرياض - حي الرمال / العمارية',
@@ -602,20 +602,11 @@ export const INITIAL_USER_ACCOUNTS: UserAccount[] = [
   {
     id: 'admin-owner',
     role: 'admin',
-    name: 'المالك (الإدارة)',
+    name: 'الإدارة',
     email: 'sakt2008@gmail.com',
     password: 'Amasa@2026',
     phone: '0500000001',
     avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
-  },
-  {
-    id: 'guard',
-    role: 'guard',
-    name: 'أبو راشد (حارس العقارات)',
-    email: 'guard.amasa@gmail.com',
-    password: 'guard',
-    phone: '0598881234',
-    avatar: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?auto=format&fit=crop&w=200&q=80',
   },
 ];
 

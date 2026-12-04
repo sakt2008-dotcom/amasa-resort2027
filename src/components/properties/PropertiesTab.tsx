@@ -47,13 +47,14 @@ import { AddPropertyModal } from './AddPropertyModal';
 import { MergeUnitsModal } from './MergeUnitsModal';
 import { TransferUnitModal } from './TransferUnitModal';
 import { UnitContractTemplateCard } from './UnitContractTemplateCard';
+import { UnitDepositRequestTemplateCard } from './UnitDepositRequestTemplateCard';
 import { VideoUploader, SmartVideoPlayer } from '../video/VideoUploader';
 import { BankQrField } from './BankQrField';
 import { isExternalVideoLink, shareOrDownloadVideoFile, uploadPhotoFile } from '../../lib/mediaStorage';
 import { openExternalUrlSafely } from '../../lib/customerLinks';
 import { getAggregatedProperty } from '../../lib/propertyAggregate';
 import { fmtN } from '../../lib/format';
-import { isLinkedEstate, createDefaultSectionsForProperty, resolvePropertyHasSections, getPropertyKind, getHierarchyLabels, describeChildrenCount, getChildCount } from '../../lib/propertyUtils';
+import { buildDefaultUnitContractTemplate, DEFAULT_CONTRACT_TERMS, isLinkedEstate, createDefaultSectionsForProperty, resolvePropertyHasSections, getPropertyKind, getHierarchyLabels, describeChildrenCount, getChildCount } from '../../lib/propertyUtils';
 import { LuxIcon } from '../ui/lux';
 import { Head, Acts, Act, Infos, Info, Pill, Tag, SearchBox, Row, Switch, Acc, Field, Check as CheckRow, Sheet, Seg, Face, Tile, IconBtn } from '../ui/kit';
 import { EmptyBox } from '../dashboard/DashboardCards';
@@ -100,8 +101,7 @@ export const PropertiesTab: React.FC = () => {
   const [selectedPropertyDetailId, setSelectedPropertyDetailId] = useState<string | null>(null);
   const [editSectionKey, setEditSectionKey] = useState<string | null>(null);
   const [editFormData, setEditFormData] = useState<Partial<Property>>({});
-  const [newPropertyFeatureText, setNewPropertyFeatureText] = useState('');
-  const [newPropertyTermText, setNewPropertyTermText] = useState('');
+  const [editBase, setEditBase] = useState<Property | null>(null);
   const [editErrorMsg, setEditErrorMsg] = useState<string | null>(null);
   const [propertyToDelete, setPropertyToDelete] = useState<Property | null>(null);
   const [activeSectionId, setActiveSectionId] = useState<string>('section-1');
@@ -135,7 +135,6 @@ export const PropertiesTab: React.FC = () => {
   const [editingSection, setEditingSection] = useState<PropertySection | null>(null);
   const [sectionFormData, setSectionFormData] = useState<Partial<PropertySection>>({});
   const [confirmDeleteSectionId, setConfirmDeleteSectionId] = useState<string | null>(null);
-  const [newFeatureText, setNewFeatureText] = useState('');
 
   // Image preview modal
   const [previewImage, setPreviewImage] = useState<string | null>(null);
@@ -144,33 +143,33 @@ export const PropertiesTab: React.FC = () => {
   // iCal sync modal
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncPropId, setSyncPropId] = useState<string | null>(null);
-  const [copiedSyncKey, setCopiedSyncKey] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const [gathernUrl, setGathernUrl] = useState('');
   const [bookingUrl, setBookingUrl] = useState('');
   const [airbnbUrl, setAirbnbUrl] = useState('');
-
-  const [syncStatuses, setSyncStatuses] = useState<Record<string, { gathern?: boolean; booking?: boolean; airbnb?: boolean; lastSync?: string }>>(() => {
-    try {
-      const s = localStorage.getItem('property_calendar_sync_status');
-      if (s) return JSON.parse(s);
-    } catch {}
-    return {
-      'al-taraf': { gathern: true, booking: true, airbnb: false, lastSync: 'منذ 5 دقائق' },
-      'al-baylasan': { gathern: true, booking: false, airbnb: false, lastSync: 'منذ 18 دقيقة' },
-      rans: { gathern: false, booking: false, airbnb: false },
-      alma: { gathern: true, booking: true, airbnb: false, lastSync: 'منذ ساعة' },
-      naya: { gathern: false, booking: false, airbnb: false },
-      hamran: { gathern: false, booking: false, airbnb: false },
-    };
-  });
 
   const [sharingVideoKey, setSharingVideoKey] = useState<string | null>(null);
 
   const showToast = (text: string) => {
     setToastMsg(text);
     setTimeout(() => setToastMsg(null), 2500);
+  };
+
+  // عقارات بلا قالب عقد خاص (تستخدم القالب العام حالياً)
+  const propertiesWithoutOwnContract = properties.filter((p) => !(p.contractTemplate || '').trim());
+
+  // يعطي كل عقار نسخته الخاصة من القالب والشروط ليعدّلها بحرية دون التأثير على غيره
+  const handleSeedOwnContracts = () => {
+    let count = 0;
+    properties.forEach((p) => {
+      if ((p.contractTemplate || '').trim()) return;
+      updateProperty(p.id, {
+        contractTemplate: messageTemplates.contract?.trim() || buildDefaultUnitContractTemplate({ unitLabel: p.name }),
+        contractTerms: p.contractTerms && p.contractTerms.length > 0 ? p.contractTerms : [...DEFAULT_CONTRACT_TERMS],
+      });
+      count += 1;
+    });
+    showToast(count > 0 ? `تم إعطاء ${count} عقار قالب عقد وشروطاً خاصة بكل منها` : 'كل العقارات لديها قالب خاص مسبقاً');
   };
 
   const handleSharePropertyVideoAsFile = async (videoUrl: string, title: string, key: string) => {
@@ -208,39 +207,25 @@ export const PropertiesTab: React.FC = () => {
     setSyncModalOpen(true);
   };
 
-  const copySyncText = (text: string, key: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedSyncKey(key);
-    setTimeout(() => setCopiedSyncKey(null), 2000);
-  };
-
+  // حفظ روابط التقويم الخارجية (جاذر إن / بوكينج / إيربنب).
+  // ملاحظة: الحفظ فقط؛ لا توجد مزامنة فعلية مع التقويم حتى يُبنى خادم الاستيراد.
   const executeSync = () => {
     if (!syncPropId) return;
-    setIsSyncing(true);
-    setSyncFeedback(null);
-    setTimeout(() => {
-      setIsSyncing(false);
-      const updated = {
-        ...syncStatuses,
-        [syncPropId]: {
-          gathern: !!gathernUrl || syncStatuses[syncPropId]?.gathern || true,
-          booking: !!bookingUrl || syncStatuses[syncPropId]?.booking || true,
-          airbnb: !!airbnbUrl || syncStatuses[syncPropId]?.airbnb || false,
-          lastSync: 'الآن',
-        },
-      };
-      setSyncStatuses(updated);
-      try {
-        localStorage.setItem('property_calendar_sync_status', JSON.stringify(updated));
-        const raw = localStorage.getItem('property_calendar_sync_urls');
-        const urls = raw ? JSON.parse(raw) : {};
-        urls[syncPropId] = { gathern: gathernUrl, booking: bookingUrl, airbnb: airbnbUrl };
-        localStorage.setItem('property_calendar_sync_urls', JSON.stringify(urls));
-      } catch {}
-      setSyncFeedback('تمت مزامنة وتقييد الحجوزات مع جاذر إن وبوكينج بنجاح!');
-      showToast('تم حفظ روابط المزامنة وتقييد الحجوزات بنجاح');
-      setTimeout(() => setSyncFeedback(null), 3000);
-    }, 1200);
+    const urls = { gathern: gathernUrl.trim(), booking: bookingUrl.trim(), airbnb: airbnbUrl.trim() };
+    const bad = Object.values(urls).some((u) => u && !/^https:\/\/[^\s]+$/i.test(u));
+    if (bad) {
+      setSyncFeedback(null);
+      showToast('الرابط غير صالح: يجب أن يبدأ بـ https:// وبدون مسافات');
+      return;
+    }
+    try {
+      const raw = localStorage.getItem('property_calendar_sync_urls');
+      const all = raw ? JSON.parse(raw) : {};
+      all[syncPropId] = urls;
+      localStorage.setItem('property_calendar_sync_urls', JSON.stringify(all));
+    } catch {}
+    setSyncFeedback('تم حفظ الروابط. المزامنة الفعلية مع التقويم غير مفعّلة بعد، ولن تتأثر الإتاحة بها.');
+    showToast('تم حفظ روابط التقويم');
   };
 
   const filteredProperties = useMemo(() => {
@@ -272,11 +257,9 @@ export const PropertiesTab: React.FC = () => {
     setEditingSection(sec);
     setSectionFormData({
       ...sec,
-      features: [...sec.features],
       hasBreakfast: sec.hasBreakfast ?? activeProperty?.hasBreakfast ?? false,
       hasCoordinatorServices: sec.hasCoordinatorServices ?? activeProperty?.hasCoordinatorServices ?? false,
     });
-    setNewFeatureText('');
   };
 
   const saveSectionChanges = () => {
@@ -285,7 +268,12 @@ export const PropertiesTab: React.FC = () => {
       showToast('أدخل رقم الآيبان لهذه الوحدة (إلزامي لكل وحدة حتى لو تكرر)');
       return;
     }
-    updatePropertySection(activeProperty.id, editingSection.id, sectionFormData);
+    updatePropertySection(activeProperty.id, editingSection.id, {
+      ...sectionFormData,
+      ...(sectionFormData.bankName !== undefined ? { bankName: sectionFormData.bankName.trim() } : {}),
+      ...(sectionFormData.accountHolder !== undefined ? { accountHolder: sectionFormData.accountHolder.trim() } : {}),
+      ...(sectionFormData.iban !== undefined ? { iban: sectionFormData.iban.trim() } : {}),
+    });
     setEditingSection(null);
     showToast(`تم حفظ معلومات ${editingSection.name} بنجاح`);
   };
@@ -335,35 +323,15 @@ export const PropertiesTab: React.FC = () => {
     setActiveSectionId('all');
   };
 
-  const addFeatureToSection = () => {
-    if (!newFeatureText.trim()) return;
-    const current = sectionFormData.features || [];
-    setSectionFormData({ ...sectionFormData, features: [...current, newFeatureText.trim()] });
-    setNewFeatureText('');
-  };
-
-  const removeFeatureFromSection = (idx: number) => {
-    const current = sectionFormData.features || [];
-    setSectionFormData({ ...sectionFormData, features: current.filter((_, i) => i !== idx) });
-  };
-
   const sendSectionWhatsApp = (prop: Property, sec: PropertySection) => {
+    const infoLine = sec.subtitle ? `\n📋 معلومات القسم:\n• ${sec.subtitle}\n` : '';
     const text = `أهلاً وسهلاً بك 🌿
 تفاصيل وأسعار (${prop.name} - ${sec.name}):
 
 💰 الأسعار المعتمدة:
 • وسط الأسبوع: ${sec.priceWeekday} ر.س / ليلة
 • نهاية الأسبوع (الويكند): ${sec.priceWeekend} ر.س / ليلة
-
-📋 معلومات ومواصفات القسم:
-• ${sec.subtitle}
-• السعة: تتسع لـ ${sec.capacity} فرداً
-• غرف النوم: ${sec.bedrooms} | دورات المياه: ${sec.bathrooms}
-• المساحة: ${sec.areaM2} م²
-${sec.poolType ? `• المسبح: ${sec.poolType}\n` : ''}
-✨ أبرز المرافق والتجهيزات:
-${sec.features.map((f) => `• ${f}`).join('\n')}
-
+${infoLine}
 📍 الموقع: ${prop.location}
 يسعدنا تواصلكم لتأكيد الحجز!`;
 
@@ -372,13 +340,10 @@ ${sec.features.map((f) => `• ${f}`).join('\n')}
   };
 
   const copySectionInfo = (prop: Property, sec: PropertySection) => {
+    const infoLine = sec.subtitle ? `\n• المعلومات: ${sec.subtitle}` : '';
     const text = `🌿 تفاصيل وأسعار (${prop.name} - ${sec.name}):
 • السعر وسط الأسبوع: ${sec.priceWeekday} ر.س / ليلة
-• السعر نهاية الأسبوع: ${sec.priceWeekend} ر.س / ليلة
-• المعلومات: ${sec.subtitle}
-• السعة: ${sec.capacity} فرداً | غرف النوم: ${sec.bedrooms} | دورات المياه: ${sec.bathrooms}
-• المساحة: ${sec.areaM2} م²
-${sec.poolType ? `• المسبح: ${sec.poolType}\n` : ''}• المرافق: ${sec.features.join('، ')}
+• السعر نهاية الأسبوع: ${sec.priceWeekend} ر.س / ليلة${infoLine}
 • الموقع: ${prop.location}`;
 
     navigator.clipboard?.writeText(text);
@@ -391,7 +356,7 @@ ${sec.poolType ? `• المسبح: ${sec.poolType}\n` : ''}• المرافق: 
       ? prop.sections
           .map(
             (sec) =>
-              `\n--- [${sec.name}: ${sec.title}] ---\n• وسط الأسبوع: ${sec.priceWeekday} ر.س | الويكند: ${sec.priceWeekend} ر.س\n• السعة: ${sec.capacity} فرد | المساحة: ${sec.areaM2} م² | غرف: ${sec.bedrooms} | حمام: ${sec.bathrooms}\n• المسبح: ${sec.poolType}\n• المواصفات: ${sec.subtitle}\n• المرافق: ${sec.features.join('، ')}`
+              `\n--- [${sec.name}: ${sec.title}] ---\n• وسط الأسبوع: ${sec.priceWeekday} ر.س | الويكند: ${sec.priceWeekend} ر.س${sec.subtitle ? `\n• الوصف: ${sec.subtitle}` : ''}`
           )
           .join('\n')
       : '';
@@ -402,18 +367,13 @@ ${sec.poolType ? `• المسبح: ${sec.poolType}\n` : ''}• المرافق: 
 • وسط الأسبوع: ${prop.basePriceWeekday} ر.س / ليلة
 • نهاية الأسبوع (الويكند): ${prop.basePriceWeekend} ر.س / ليلة
 • التأمين المسترد: ${prop.insuranceAmount} ر.س | العربون: ${prop.defaultDeposit} ر.س
-• أوقات الدخول والخروج: دخول ${prop.checkInTimeText} - خروج ${prop.checkOutTimeText}
-• السعة: ${prop.capacity} فرد | المساحة: ${prop.areaM2} م² | غرف النوم: ${prop.bedrooms} | دورات المياه: ${prop.bathrooms}
-• المسبح: ${prop.poolType}
-• الوصف: ${prop.subtitle}
-• المرافق والتجهيزات: ${prop.features.join('، ')}
+• أوقات الدخول والخروج: دخول ${prop.checkInTimeText} - خروج ${prop.checkOutTimeText}${prop.subtitle ? `\n• الوصف: ${prop.subtitle}` : ''}
 ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''}
 🏦 الحساب البنكي المعتمد:
-• البنك: ${prop.bankName}
-• المستفيد: ${prop.accountHolder}
-• الآيبان (IBAN): ${prop.iban}
-📍 خريطة Google: https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${prop.name} ${prop.location}`)}
-📸 صور العقار: ${prop.coverImage}${prop.videoUrls && prop.videoUrls.length > 0 ? `\n🎥 جولة فيديو للعقار: ${prop.videoUrls[0]}` : ''}`;
+• البنك: ${prop.bankName || '—'}
+• المستفيد: ${prop.accountHolder || '—'}
+• الآيبان (IBAN): ${prop.iban || '—'}
+📍 خريطة Google: https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${prop.name} ${prop.location}`)}${prop.coverImage ? `\n📸 صور العقار: ${prop.coverImage}` : ''}${prop.videoUrls && prop.videoUrls.length > 0 ? `\n🎥 جولة فيديو للعقار: ${prop.videoUrls[0]}` : ''}`;
 
     navigator.clipboard?.writeText(text);
     showToast(`تم نسخ كل بيانات ${prop.name} بالكامل بنقرة واحدة!`);
@@ -423,12 +383,10 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
     const target = propOverride || activeProperty;
     if (target) {
       setEditSectionKey(sectionKey);
+      setEditBase(target);
       setEditErrorMsg(null);
-      setNewPropertyFeatureText('');
-      setNewPropertyTermText('');
       setEditFormData({
         ...target,
-        features: [...(target.features || [])],
         contractTerms: [...(target.contractTerms || [])],
       });
     }
@@ -457,7 +415,6 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
       code: editFormData.code !== undefined ? editFormData.code.trim() || activeProperty.code : activeProperty.code,
       location: editFormData.location !== undefined ? editFormData.location.trim() : activeProperty.location,
       subtitle: editFormData.subtitle !== undefined ? editFormData.subtitle.trim() : activeProperty.subtitle,
-      poolType: editFormData.poolType !== undefined ? editFormData.poolType.trim() : activeProperty.poolType,
       checkInTimeText:
         editFormData.checkInTimeText !== undefined
           ? editFormData.checkInTimeText.trim()
@@ -466,18 +423,13 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
         editFormData.checkOutTimeText !== undefined
           ? editFormData.checkOutTimeText.trim()
           : activeProperty.checkOutTimeText,
-      bankName: editFormData.bankName !== undefined ? editFormData.bankName.trim() : activeProperty.bankName,
-      accountHolder:
-        editFormData.accountHolder !== undefined ? editFormData.accountHolder.trim() : activeProperty.accountHolder,
-      iban: editFormData.iban !== undefined ? editFormData.iban.trim() : activeProperty.iban,
+      bankName: (editFormData.bankName !== undefined ? editFormData.bankName : activeProperty.bankName || '').trim(),
+      accountHolder: (editFormData.accountHolder !== undefined ? editFormData.accountHolder : activeProperty.accountHolder || '').trim(),
+      iban: (editFormData.iban !== undefined ? editFormData.iban : activeProperty.iban || '').trim(),
       basePriceWeekday: Number(editFormData.basePriceWeekday ?? activeProperty.basePriceWeekday) || 0,
       basePriceWeekend: Number(editFormData.basePriceWeekend ?? activeProperty.basePriceWeekend) || 0,
       insuranceAmount: Number(editFormData.insuranceAmount ?? activeProperty.insuranceAmount) || 0,
       defaultDeposit: Number(editFormData.defaultDeposit ?? activeProperty.defaultDeposit) || 0,
-      capacity: Number(editFormData.capacity ?? activeProperty.capacity) || 0,
-      bedrooms: Number(editFormData.bedrooms ?? activeProperty.bedrooms) || 0,
-      bathrooms: Number(editFormData.bathrooms ?? activeProperty.bathrooms) || 0,
-      areaM2: Number(editFormData.areaM2 ?? activeProperty.areaM2) || 0,
       subUnitsCount: Number(editFormData.subUnitsCount ?? activeProperty.subUnitsCount) || 1,
       hasSections: isLinkedEstate(activeProperty)
         ? false
@@ -499,17 +451,36 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           : editFormData.sections ?? activeProperty.sections,
     };
 
-    updateProperty(selectedPropertyDetailId, sanitizedData);
+    // نحفظ الحقول التي عدّلها المستخدم فقط، حتى لا تُلغى تغييرات أخرى (أسعار/رسوم) تمت أثناء فتح الشاشة
+    const base: Record<string, unknown> = (editBase || activeProperty) as unknown as Record<string, unknown>;
+    const changedData: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(sanitizedData)) {
+      if (JSON.stringify(v) !== JSON.stringify(base[k])) changedData[k] = v;
+    }
+    if (Object.keys(changedData).length > 0) {
+      updateProperty(selectedPropertyDetailId, changedData as Partial<Property>);
+    }
     setEditErrorMsg(null);
     setEditSectionKey(null);
     showToast(`تم حفظ التعديلات على عقار "${sanitizedData.name}" بنجاح`);
   };
 
-  const handleConfirmDeleteProperty = () => {
+  const [deleteBlockedCount, setDeleteBlockedCount] = useState(0);
+  const closeDeleteProperty = () => {
+    setPropertyToDelete(null);
+    setDeleteBlockedCount(0);
+  };
+
+  const handleConfirmDeleteProperty = (cancelActiveBookings = false) => {
     if (!propertyToDelete) return;
     const targetId = propertyToDelete.id;
-    const res = deleteProperty(targetId);
-    setPropertyToDelete(null);
+    const res = deleteProperty(targetId, { cancelActiveBookings });
+    if (!res.success && res.blockedBookings) {
+      // عليه حجوزات فعّالة: نُبقي النافذة مفتوحة ونعرض خيار إلغاء الحجوزات وحذف العقار
+      setDeleteBlockedCount(res.blockedBookings);
+      return;
+    }
+    closeDeleteProperty();
     if (res.success && selectedPropertyDetailId === targetId) {
       setSelectedPropertyDetailId(null);
       setEditSectionKey(null);
@@ -545,20 +516,6 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
     }
   };
 
-  const addPropertyFeatureToEdit = () => {
-    const v = newPropertyFeatureText.trim();
-    if (!v) return;
-    setEditFormData({ ...editFormData, features: [...(editFormData.features || []), v] });
-    setNewPropertyFeatureText('');
-  };
-
-  const addPropertyTermToEdit = () => {
-    const v = newPropertyTermText.trim();
-    if (!v) return;
-    setEditFormData({ ...editFormData, contractTerms: [...(editFormData.contractTerms || []), v] });
-    setNewPropertyTermText('');
-  };
-
   const closePropertyInfoEdit = () => {
     setEditSectionKey(null);
     setEditErrorMsg(null);
@@ -591,6 +548,15 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                 />
                 <Act tone="ink" icon={Plus} label="إضافة وحدة" title="إضافة وحدة جديدة" onClick={() => setIsAddPropertyModalOpen(true)} />
               </Acts>
+            )}
+            {hasPropertiesFullAccess && propertiesWithoutOwnContract.length > 0 && (
+              <Act
+                tone="soft"
+                icon={FileText}
+                label={`قالب عقد خاص لكل عقار (${propertiesWithoutOwnContract.length})`}
+                title="إعطاء كل عقار نسخته الخاصة من قالب العقد وشروطه"
+                onClick={handleSeedOwnContracts}
+              />
             )}
           </section>
 
@@ -668,6 +634,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                     <Infos cols={2}>
                       {prop.assignedGuardName && <Info label="الحارس" value={prop.assignedGuardName} />}
                       {prop.assignedGuardName && <Info label="جوال الحارس" value={prop.assignedGuardPhone || '—'} ltr />}
+                      <Info label="وجبة الإفطار" value={prop.hasBreakfast ? 'يوجد فطور' : 'لا يوجد'} hi={!!prop.hasBreakfast} />
                       <Info label="خدمات المنسقات" value={prop.hasCoordinatorServices ? 'يوجد' : 'لا يوجد'} hi={!!prop.hasCoordinatorServices} />
                       <Info
                         label={kind === 'estate' ? 'الوحدات' : 'الأقسام'}
@@ -709,26 +676,9 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                     <div className="space-y-2 pt-1" onClick={(e) => e.stopPropagation()}>
                       {hasPropertiesFullAccess ? (
                         <>
-                          <Acts cols={3}>
-                            <Act stack tone="soft" icon={Copy} label="نسخ البيانات" onClick={() => copyAllPropertyData(prop)} />
-                            <Act
-                              stack
-                              tone="sand"
-                              icon={Copy}
-                              label="نسخ الوحدة"
-                              title="إنشاء نسخة كاملة ومطابقة من هذه الوحدة"
-                              onClick={(e) => handleDuplicateProperty(e, prop.id)}
-                            />
-                            <Act
-                              stack
-                              tone="jadeS"
-                              icon={ArrowLeftRight}
-                              label="نقل"
-                              title="نقل الوحدة أو أقسامها إلى عقار آخر"
-                              onClick={() => setTransferModalState({ isOpen: true, sourcePropertyId: prop.id })}
-                            />
-                          </Acts>
+                          {/* النسخ والنقل والحذف داخل تفاصيل العقار فقط (منعاً للتكرار) */}
                           <Acts cols={2}>
+                            <Act tone="soft" icon={Copy} label="نسخ البيانات" onClick={() => copyAllPropertyData(prop)} />
                             <Act
                               tone="ink"
                               icon={Edit2}
@@ -738,7 +688,6 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                                 startEditProperty('info', prop);
                               }}
                             />
-                            <Act tone="garnS" icon={Trash2} label="حذف" onClick={() => setPropertyToDelete(prop)} />
                           </Acts>
                         </>
                       ) : (
@@ -891,6 +840,28 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
               );
             })()}
             <Row
+              icon={Coffee}
+              tone="sand"
+              title="وجبة الإفطار"
+              sub={activeProperty.hasBreakfast ? 'يوجد فطور' : 'لا يوجد'}
+              end={
+                hasPropertiesFullAccess ? (
+                  <Switch
+                    on={!!activeProperty.hasBreakfast}
+                    label="تفعيل وجبة الإفطار"
+                    onChange={() => {
+                      togglePropertyBreakfast(activeProperty.id);
+                      showToast('تم تحديث توفر وجبة الإفطار للوحدة');
+                    }}
+                  />
+                ) : (
+                  <Tag tone={activeProperty.hasBreakfast ? 'sand' : 'gray'}>
+                    {activeProperty.hasBreakfast ? 'يوجد فطور' : 'لا يوجد'}
+                  </Tag>
+                )
+              }
+            />
+            <Row
               icon={Sparkles}
               tone="garn"
               title="خدمات المنسقات"
@@ -912,7 +883,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                 )
               }
             />
-            <p className="kt-note">الأسعار والإفطار تُضبط من صفحة «ضبط الأسعار».</p>
+            <p className="kt-note">أسعار الليالي ومبلغ الإفطار تُضبط من صفحة «ضبط الأسعار».</p>
           </section>
 
           {/* العقار المدمج (نظام حمران) */}
@@ -990,6 +961,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
               <div className="space-y-2.5">
                 {activeProperty.sections.map((sec, idx) => {
                   const isOpen = effectiveSectionId === sec.id;
+                  const secBf = sec.hasBreakfast ?? activeProperty.hasBreakfast;
                   const secCoord = sec.hasCoordinatorServices ?? activeProperty.hasCoordinatorServices;
                   return (
                     <Acc
@@ -1041,38 +1013,20 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                         </Acts>
                       )}
 
-                      <CheckRow
-                        label="خدمات المنسقات"
-                        value={secCoord ? 'متوفرة' : 'غير متوفرة'}
-                        state={secCoord ? 'ok' : 'idle'}
-                      />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <CheckRow
+                          label="وجبة الإفطار"
+                          value={secBf ? 'يوجد فطور' : 'لا يوجد'}
+                          state={secBf ? 'ok' : 'idle'}
+                        />
+                        <CheckRow
+                          label="خدمات المنسقات"
+                          value={secCoord ? 'متوفرة' : 'غير متوفرة'}
+                          state={secCoord ? 'ok' : 'idle'}
+                        />
+                      </div>
 
                       {sec.subtitle && <p className="kt-note" style={{ fontSize: 13.5 }}>{sec.subtitle}</p>}
-
-                      <Infos cols={2}>
-                        <Info label="السعة" value={`${sec.capacity} فرد`} />
-                        <Info label="غرف النوم" value={sec.bedrooms} />
-                        <Info label="دورات المياه" value={sec.bathrooms} />
-                        <Info label="المساحة" value={`${sec.areaM2} م²`} />
-                        {sec.poolType && <Info wide label="المسبح أو الجاكوزي" value={sec.poolType} />}
-                      </Infos>
-
-                      {sec.features && sec.features.length > 0 && (
-                        <div className="kt-field">
-                          <span className="kt-field-h">
-                            <span>المرافق والتجهيزات</span>
-                            <em>{sec.features.length}</em>
-                          </span>
-                          <div className="space-y-2">
-                            {sec.features.map((feat, fi) => (
-                              <div key={fi} className="kt-feat">
-                                <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>{feat}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
 
                       {sec.videoItems && sec.videoItems.length > 0 && (
                         <div className="kt-field">
@@ -1125,6 +1079,11 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                     canEdit={hasPropertiesFullAccess}
                     onSaved={(msg) => showToast(msg)}
                   />
+                  <UnitDepositRequestTemplateCard
+                    property={activeProperty}
+                    canEdit={hasPropertiesFullAccess}
+                    onSaved={(msg) => showToast(msg)}
+                  />
                 </Acc>
               </div>
             </section>
@@ -1150,58 +1109,35 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
             </section>
           )}
 
-          {/* Customer Contract Template Card for Standalone / Single-Unit Property */}
+          {/* Customer Contract & Deposit Request Template Cards for Standalone / Single-Unit Property */}
           {(!resolvePropertyHasSections(activeProperty) || !activeProperty.sections || activeProperty.sections.length === 0) && (
-            <UnitContractTemplateCard
-              property={activeProperty}
-              mode="property"
-              canEdit={hasPropertiesFullAccess}
-              onSaved={(msg) => showToast(msg)}
-            />
+            <div className="space-y-3">
+              <UnitContractTemplateCard
+                property={activeProperty}
+                mode="property"
+                canEdit={hasPropertiesFullAccess}
+                onSaved={(msg) => showToast(msg)}
+              />
+              <UnitDepositRequestTemplateCard
+                property={activeProperty}
+                canEdit={hasPropertiesFullAccess}
+                onSaved={(msg) => showToast(msg)}
+              />
+            </div>
           )}
 
           {/* General Property Info Card */}
           <section className="lux-card p-4 space-y-3">
-            <Head
-              title="معلومات العقار"
-              icon={FileText}
-              action={
-                hasPropertiesFullAccess && editSectionKey !== 'info' ? (
-                  <Act small tone="line" icon={Edit2} label="تعديل" title="تعديل البيانات" onClick={() => startEditProperty('info')} />
-                ) : undefined
-              }
-            />
+            <Head title="معلومات العقار" icon={FileText} />
 
             <div className="space-y-3">
               {activeProperty.subtitle && <p className="kt-note" style={{ fontSize: 13.5 }}>{activeProperty.subtitle}</p>}
               <Infos cols={2}>
-                <Info label="السعة" value={`${activeProperty.capacity} فرد`} />
-                <Info label="غرف النوم" value={activeProperty.bedrooms} />
-                <Info label="دورات المياه" value={activeProperty.bathrooms} />
-                <Info label="المساحة" value={`${activeProperty.areaM2} م²`} />
                 <Info label="العربون" value={`${activeProperty.defaultDeposit} ر.س`} />
                 <Info label="التأمين" value={`${activeProperty.insuranceAmount} ر.س`} />
                 <Info label="وقت الدخول" value={activeProperty.checkInTimeText} />
                 <Info label="وقت الخروج" value={activeProperty.checkOutTimeText} />
-                {activeProperty.poolType && <Info wide label="المسبح" value={activeProperty.poolType} />}
               </Infos>
-
-              {activeProperty.features && activeProperty.features.length > 0 && (
-                <div className="kt-field">
-                  <span className="kt-field-h">
-                    <span>المرافق والتجهيزات</span>
-                    <em>{activeProperty.features.length}</em>
-                  </span>
-                  <div className="space-y-2">
-                    {activeProperty.features.map((feat, idx) => (
-                      <div key={idx} className="kt-feat">
-                        <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>{feat}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           </section>
 
@@ -1214,10 +1150,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
               </p>
               <Infos cols={2}>
                 <Info label="الوحدات" value={`${agg.units.length}`} />
-                <Info label="السعة" value={`${fmtN(agg.capacity)} ضيف`} />
-                <Info label="الغرف / الحمامات" value={`${agg.bedrooms} / ${agg.bathrooms}`} />
-                <Info label="المساحة" value={`${fmtN(agg.areaM2)} م²`} />
-                <Info wide label="نطاق الأسعار" value={agg.minPrice ? `${fmtN(agg.minPrice)} – ${fmtN(agg.maxPrice)} ر.س` : '—'} />
+                <Info label="نطاق الأسعار" value={agg.minPrice ? `${fmtN(agg.minPrice)} – ${fmtN(agg.maxPrice)} ر.س` : '—'} />
               </Infos>
               {agg.groups.map((g) => (
                 <div key={g.key} className="kt-sub">
@@ -1296,7 +1229,12 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
             </Acts>
 
             <div className="grid grid-cols-3 gap-2">
-              {(activeProperty.images || [activeProperty.coverImage]).map((img, idx) => {
+              {(activeProperty.images && activeProperty.images.length > 0
+                ? activeProperty.images
+                : activeProperty.coverImage
+                ? [activeProperty.coverImage]
+                : []
+              ).map((img, idx) => {
                 const isCover = img === activeProperty.coverImage;
                 return (
                   <div
@@ -1519,37 +1457,38 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
               tone="ch"
               action={
                 hasPropertiesFullAccess && editSectionKey !== 'bank' ? (
-                  <Act
-                    small
-                    tone="line"
-                    icon={Edit2}
-                    label={activeProperty.iban ? 'تعديل' : 'إضافة'}
-                    title={activeProperty.iban ? 'تعديل الحساب' : 'إضافة حساب'}
-                    onClick={() => startEditProperty('bank')}
-                  />
-                ) : undefined
-              }
-            />
+                    <Act
+                      small
+                      tone="line"
+                      icon={Edit2}
+                      label={activeProperty.iban || activeProperty.accountHolder ? 'تعديل' : 'إضافة'}
+                      title={activeProperty.iban || activeProperty.accountHolder ? 'تعديل الحساب' : 'إضافة حساب'}
+                      onClick={() => startEditProperty('bank')}
+                    />
+                  ) : undefined
+                }
+              />
 
-            {editSectionKey === 'bank' ? (
-              <div className="space-y-3 animate-in fade-in">
-                <div className="kt-fields">
-                  <Field label="اسم البنك">
-                    <input
-                      type="text"
-                      value={editFormData.bankName || ''}
-                      onChange={(e) => setEditFormData({ ...editFormData, bankName: e.target.value })}
-                      className="kt-input"
-                    />
-                  </Field>
-                  <Field label="صاحب الحساب">
-                    <input
-                      type="text"
-                      value={editFormData.accountHolder || ''}
-                      onChange={(e) => setEditFormData({ ...editFormData, accountHolder: e.target.value })}
-                      className="kt-input"
-                    />
-                  </Field>
+              {editSectionKey === 'bank' ? (
+                <div className="space-y-3 animate-in fade-in">
+                  <div className="kt-fields">
+                    <Field label="اسم البنك">
+                      <input
+                        type="text"
+                        value={editFormData.bankName ?? ''}
+                        onChange={(e) => setEditFormData({ ...editFormData, bankName: e.target.value })}
+                        className="kt-input"
+                      />
+                    </Field>
+                    <Field label="صاحب الحساب">
+                      <input
+                        type="text"
+                        value={editFormData.accountHolder ?? ''}
+                        onChange={(e) => setEditFormData({ ...editFormData, accountHolder: e.target.value })}
+                        placeholder="أدخل اسم صاحب الحساب"
+                        className="kt-input"
+                      />
+                    </Field>
                   <Field label="رقم الآيبان (IBAN)" className="kt-wide">
                     <input
                       type="text"
@@ -1703,56 +1642,6 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           </div>
 
           <div className="kt-sub">
-            <p className="kt-sub-t">المواصفات</p>
-            <div className="kt-fields">
-              <Field label="السعة (فرد)">
-                <input
-                  type="number"
-                  min={0}
-                  className="kt-input kt-num"
-                  value={editFormData.capacity ?? 0}
-                  onChange={(e) => setEditFormData({ ...editFormData, capacity: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="غرف النوم">
-                <input
-                  type="number"
-                  min={0}
-                  className="kt-input kt-num"
-                  value={editFormData.bedrooms ?? 0}
-                  onChange={(e) => setEditFormData({ ...editFormData, bedrooms: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="دورات المياه">
-                <input
-                  type="number"
-                  min={0}
-                  className="kt-input kt-num"
-                  value={editFormData.bathrooms ?? 0}
-                  onChange={(e) => setEditFormData({ ...editFormData, bathrooms: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="المساحة (م²)">
-                <input
-                  type="number"
-                  min={0}
-                  className="kt-input kt-num"
-                  value={editFormData.areaM2 ?? 0}
-                  onChange={(e) => setEditFormData({ ...editFormData, areaM2: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="المسبح / الجاكوزي" hint="اختياري" className="kt-wide">
-                <input
-                  type="text"
-                  className="kt-input"
-                  value={editFormData.poolType || ''}
-                  onChange={(e) => setEditFormData({ ...editFormData, poolType: e.target.value })}
-                />
-              </Field>
-            </div>
-          </div>
-
-          <div className="kt-sub">
             <p className="kt-sub-t">الخصائص</p>
             <div className="kt-fields">
               {!isLinkedEstate(activeProperty) && (
@@ -1774,6 +1663,21 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
               )}
               <div className="kt-field">
                 <span className="kt-field-h">
+                  <span>وجبة الإفطار</span>
+                </span>
+                <Seg
+                  compact
+                  label="وجبة الإفطار"
+                  value={editFormData.hasBreakfast ? 'yes' : 'no'}
+                  onChange={(v) => setEditFormData({ ...editFormData, hasBreakfast: v === 'yes' })}
+                  items={[
+                    { id: 'yes' as const, label: 'يوجد فطور' },
+                    { id: 'no' as const, label: 'لا يوجد' },
+                  ]}
+                />
+              </div>
+              <div className="kt-field">
+                <span className="kt-field-h">
                   <span>خدمات المنسقات</span>
                 </span>
                 <Seg
@@ -1791,125 +1695,10 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           </div>
 
           <div className="kt-sub">
-            <p className="kt-sub-t">المرافق والتجهيزات</p>
-            {(editFormData.features || []).map((feat, idx) => (
-              <div key={idx} className="kt-bk">
-                <div className="kt-bk-h">
-                  <span className="kt-row-t">
-                    <span className="kt-row-n" style={{ whiteSpace: 'normal' }}>
-                      {feat}
-                    </span>
-                  </span>
-                  <IconBtn
-                    icon={X}
-                    tone="garn"
-                    label={`حذف ${feat}`}
-                    onClick={() =>
-                      setEditFormData({
-                        ...editFormData,
-                        features: (editFormData.features || []).filter((_, i) => i !== idx),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-            ))}
-            <input
-              type="text"
-              aria-label="مرفق جديد"
-              className="kt-input"
-              value={newPropertyFeatureText}
-              onChange={(e) => setNewPropertyFeatureText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addPropertyFeatureToEdit();
-                }
-              }}
-              placeholder="مرفق جديد (مثال: ركن شواء)"
-            />
-            <Act tone="soft" icon={Plus} label="إضافة مرفق" onClick={addPropertyFeatureToEdit} />
-          </div>
-
-          <div className="kt-sub">
-            <p className="kt-sub-t">صيغة عقد الإيجار</p>
+            <p className="kt-sub-t">صيغة العقد وشروطه</p>
             <p className="kt-note">
-              {(editFormData.contractTemplate || '').trim()
-                ? 'صيغة خاصة بهذا العقار.'
-                : 'يستخدم القالب العام. اكتب صيغة هنا لتخصيصها.'}
+              لكل عقار قالب عقد وشروط خاصة به. تُعدَّل من بطاقة «قالب صيغة العقد» داخل صفحة العقار (وكذلك لكل قسم)، ومواعيد الدخول والخروج من الحقول أعلاه.
             </p>
-            <textarea
-              aria-label="صيغة عقد الإيجار"
-              rows={8}
-              dir="rtl"
-              className="kt-input kt-ta"
-              value={editFormData.contractTemplate || ''}
-              onChange={(e) => setEditFormData({ ...editFormData, contractTemplate: e.target.value })}
-              placeholder="اتركه فارغاً لاستخدام القالب العام"
-            />
-            <p className="kt-note">
-              المتغيرات: {'{اسم_العقار} {اسم_القسم} {اسم_العميل} {رقم_الجوال} {رقم_الحجز} {تاريخ_الدخول} {وقت_الدخول} {تاريخ_الخروج} {وقت_الخروج} {المبلغ_الإجمالي} {مبلغ_العربون} {المبلغ_المتبقي} {مبلغ_التأمين} {شروط_العقد}'}
-            </p>
-            <Acts cols={2}>
-              <Act
-                small
-                tone="soft"
-                icon={Copy}
-                label="نسخ القالب العام"
-                title="نسخ القالب العام كنقطة بداية"
-                onClick={() => setEditFormData({ ...editFormData, contractTemplate: messageTemplates.contract || '' })}
-              />
-              <Act
-                small
-                tone="line"
-                icon={X}
-                label="استخدام العام"
-                title="مسح الصيغة الخاصة والعودة للقالب العام"
-                disabled={!(editFormData.contractTemplate || '').trim()}
-                onClick={() => setEditFormData({ ...editFormData, contractTemplate: '' })}
-              />
-            </Acts>
-          </div>
-
-          <div className="kt-sub">
-            <p className="kt-sub-t">شروط العقد</p>
-            {(editFormData.contractTerms || []).map((term, idx) => (
-              <div key={idx} className="kt-bk">
-                <div className="kt-bk-h">
-                  <span className="kt-row-t">
-                    <span className="kt-row-n" style={{ whiteSpace: 'normal' }}>
-                      {idx + 1}. {term}
-                    </span>
-                  </span>
-                  <IconBtn
-                    icon={X}
-                    tone="garn"
-                    label={`حذف الشرط ${idx + 1}`}
-                    onClick={() =>
-                      setEditFormData({
-                        ...editFormData,
-                        contractTerms: (editFormData.contractTerms || []).filter((_, i) => i !== idx),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-            ))}
-            <input
-              type="text"
-              aria-label="شرط جديد"
-              className="kt-input"
-              value={newPropertyTermText}
-              onChange={(e) => setNewPropertyTermText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addPropertyTermToEdit();
-                }
-              }}
-              placeholder="شرط عقد جديد"
-            />
-            <Act tone="soft" icon={Plus} label="إضافة شرط" onClick={addPropertyTermToEdit} />
           </div>
 
           <div className="kt-sub">
@@ -2016,93 +1805,39 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                 onChange={(e) => setSectionFormData({ ...sectionFormData, subtitle: e.target.value })}
               />
             </Field>
-            <Field label="السعة">
-              <input
-                type="number"
-                className="kt-input kt-num"
-                value={sectionFormData.capacity || 0}
-                onChange={(e) => setSectionFormData({ ...sectionFormData, capacity: Number(e.target.value) })}
-              />
-            </Field>
-            <Field label="غرف النوم">
-              <input
-                type="number"
-                className="kt-input kt-num"
-                value={sectionFormData.bedrooms || 0}
-                onChange={(e) => setSectionFormData({ ...sectionFormData, bedrooms: Number(e.target.value) })}
-              />
-            </Field>
-            <Field label="دورات المياه">
-              <input
-                type="number"
-                className="kt-input kt-num"
-                value={sectionFormData.bathrooms || 0}
-                onChange={(e) => setSectionFormData({ ...sectionFormData, bathrooms: Number(e.target.value) })}
-              />
-            </Field>
-            <Field label="المساحة م²">
-              <input
-                type="number"
-                className="kt-input kt-num"
-                value={sectionFormData.areaM2 || 0}
-                onChange={(e) => setSectionFormData({ ...sectionFormData, areaM2: Number(e.target.value) })}
-              />
-            </Field>
-            <Field label="المسبح أو الجاكوزي" hint="اختياري" className="kt-wide">
-              <input
-                type="text"
-                className="kt-input"
-                value={sectionFormData.poolType || ''}
-                onChange={(e) => setSectionFormData({ ...sectionFormData, poolType: e.target.value })}
-                placeholder="مثال: مسبح أوفر فلو دافئ"
-              />
-            </Field>
           </div>
 
-          <div className="kt-field">
-            <span className="kt-field-h">
-              <span>خدمات المنسقات</span>
-            </span>
-            <Seg
-              compact
-              label="خدمات المنسقات"
-              value={sectionFormData.hasCoordinatorServices ? 'yes' : 'no'}
-              onChange={(v) => setSectionFormData({ ...sectionFormData, hasCoordinatorServices: v === 'yes' })}
-              items={[
-                { id: 'yes' as const, label: 'يوجد' },
-                { id: 'no' as const, label: 'لا يوجد' },
-              ]}
-            />
-          </div>
-
-          <div className="kt-sub">
-            <p className="kt-sub-t">المرافق والتجهيزات</p>
-            {(sectionFormData.features || []).map((feat, idx) => (
-              <div key={idx} className="kt-bk">
-                <div className="kt-bk-h">
-                  <span className="kt-row-t">
-                    <span className="kt-row-n" style={{ whiteSpace: 'normal' }}>
-                      {feat}
-                    </span>
-                  </span>
-                  <IconBtn icon={X} tone="garn" label={`حذف ${feat}`} onClick={() => removeFeatureFromSection(idx)} />
-                </div>
-              </div>
-            ))}
-            <input
-              type="text"
-              className="kt-input"
-              value={newFeatureText}
-              onChange={(e) => setNewFeatureText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addFeatureToSection();
-                }
-              }}
-              placeholder="مرفق جديد (مثال: ركن شواء)"
-            />
-            <Act tone="soft" icon={Plus} label="إضافة مرفق" onClick={addFeatureToSection} />
+          <div className="kt-fields">
+            <div className="kt-field">
+              <span className="kt-field-h">
+                <span>وجبة الإفطار</span>
+              </span>
+              <Seg
+                compact
+                label="وجبة الإفطار"
+                value={sectionFormData.hasBreakfast ? 'yes' : 'no'}
+                onChange={(v) => setSectionFormData({ ...sectionFormData, hasBreakfast: v === 'yes' })}
+                items={[
+                  { id: 'yes' as const, label: 'يوجد فطور' },
+                  { id: 'no' as const, label: 'لا يوجد' },
+                ]}
+              />
+            </div>
+            <div className="kt-field">
+              <span className="kt-field-h">
+                <span>خدمات المنسقات</span>
+              </span>
+              <Seg
+                compact
+                label="خدمات المنسقات"
+                value={sectionFormData.hasCoordinatorServices ? 'yes' : 'no'}
+                onChange={(v) => setSectionFormData({ ...sectionFormData, hasCoordinatorServices: v === 'yes' })}
+                items={[
+                  { id: 'yes' as const, label: 'يوجد' },
+                  { id: 'no' as const, label: 'لا يوجد' },
+                ]}
+              />
+            </div>
           </div>
 
           {isInternalEstate && (
@@ -2237,7 +1972,12 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
 
               <Head title="الصور الحالية" icon={ImageIcon} count={activeProperty.images?.length || 0} />
               <div className="grid grid-cols-2 gap-2.5">
-                {(activeProperty.images || [activeProperty.coverImage]).map((img, idx) => {
+                {(activeProperty.images && activeProperty.images.length > 0
+                  ? activeProperty.images
+                  : activeProperty.coverImage
+                  ? [activeProperty.coverImage]
+                  : []
+                ).map((img, idx) => {
                   const isCover = img === activeProperty.coverImage;
                   return (
                     <div key={idx} className={`kt-bk ${isCover ? 'kt-on' : ''}`}>
@@ -2467,7 +2207,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                 <input
                   type="text"
                   className="kt-input"
-                  placeholder="مثال: أبو راشد"
+                  placeholder="أدخل اسم الحارس"
                   value={guardForm.guardName}
                   onChange={(e) => setGuardForm({ ...guardForm, guardName: e.target.value })}
                 />
@@ -2508,10 +2248,9 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
             <Acts cols={2}>
               <Act
                 tone="jade"
-                icon={isSyncing ? SpinIcon : RefreshCw}
-                label={isSyncing ? 'جارٍ المزامنة…' : 'مزامنة الآن'}
-                title="حفظ ومزامنة فورية الآن"
-                disabled={isSyncing}
+                icon={Save}
+                label="حفظ الروابط"
+                title="حفظ روابط التقويم"
                 onClick={executeSync}
               />
               <Act tone="line" label="إغلاق" onClick={() => setSyncModalOpen(false)} />
@@ -2532,28 +2271,8 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           )}
 
           <div className="kt-sub">
-            <p className="kt-sub-t">رابط تقويم العقار</p>
-            <Field label="للتصدير (Export)" hint="مباشر ومحدّث">
-              <input
-                type="text"
-                readOnly
-                dir="ltr"
-                className="kt-input"
-                value={`https://amasa.app/api/calendar/ical/${syncPropId || 'prop'}.ics?key=auth_sync_2026`}
-                onFocus={(e) => e.currentTarget.select()}
-              />
-            </Field>
-            <Act
-              tone="ink"
-              icon={copiedSyncKey === 'export' ? Check : Copy}
-              label={copiedSyncKey === 'export' ? 'تم النسخ' : 'نسخ الرابط'}
-              onClick={() => copySyncText(`https://amasa.app/api/calendar/ical/${syncPropId || 'prop'}.ics?key=auth_sync_2026`, 'export')}
-            />
-          </div>
-
-          <div className="kt-sub">
             <p className="kt-sub-t">استيراد من المنصات (Import)</p>
-            <Field label="جاذر إن" hint={syncStatuses[syncPropId || '']?.gathern ? 'متصل ✓' : 'غير مربوط'}>
+            <Field label="جاذر إن" hint={gathernUrl.trim() ? 'رابط محفوظ (غير مفعّل بعد)' : 'غير مربوط'}>
               <input
                 type="url"
                 dir="ltr"
@@ -2563,7 +2282,7 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
                 onChange={(e) => setGathernUrl(e.target.value)}
               />
             </Field>
-            <Field label="بوكينج" hint={syncStatuses[syncPropId || '']?.booking ? 'متصل ✓' : 'غير مربوط'}>
+            <Field label="بوكينج" hint={bookingUrl.trim() ? 'رابط محفوظ (غير مفعّل بعد)' : 'غير مربوط'}>
               <input
                 type="url"
                 dir="ltr"
@@ -2589,11 +2308,21 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           title="حذف العقار"
           icon={Trash2}
           tone="garn"
-          onClose={() => setPropertyToDelete(null)}
+          onClose={closeDeleteProperty}
           footer={
             <Acts cols={2}>
-              <Act tone="garnet" icon={Trash2} label="تأكيد الحذف" title="تأكيد حذف العقار" onClick={handleConfirmDeleteProperty} />
-              <Act tone="line" icon={X} label="إلغاء" onClick={() => setPropertyToDelete(null)} />
+              {deleteBlockedCount > 0 ? (
+                <Act
+                  tone="garnet"
+                  icon={Trash2}
+                  label="إلغاء الحجوزات وحذف العقار"
+                  title="إلغاء الحجوزات الفعّالة ثم حذف العقار"
+                  onClick={() => handleConfirmDeleteProperty(true)}
+                />
+              ) : (
+                <Act tone="garnet" icon={Trash2} label="تأكيد الحذف" title="تأكيد حذف العقار" onClick={() => handleConfirmDeleteProperty(false)} />
+              )}
+              <Act tone="line" icon={X} label="إلغاء" onClick={closeDeleteProperty} />
             </Acts>
           }
         >
@@ -2603,7 +2332,11 @@ ${sectionsText ? `\n🏢 الأقسام المستقلة:${sectionsText}\n` : ''
           </Infos>
           <div className="kt-err" role="alert">
             <Trash2 size={20} strokeWidth={1.8} className="shrink-0" />
-            <span>هل أنت متأكد من حذف هذا العقار؟</span>
+            <span>
+              {deleteBlockedCount > 0
+                ? `على هذا العقار ${deleteBlockedCount} حجز فعّال أو قادم. سيُلغى ثم يُحذف العقار، ولا يمكن التراجع. هل تريد المتابعة؟`
+                : 'هل أنت متأكد من حذف هذا العقار؟'}
+            </span>
           </div>
         </Sheet>
       )}

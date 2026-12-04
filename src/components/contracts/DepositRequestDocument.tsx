@@ -29,6 +29,9 @@ export interface DepositRequestData {
   /** صورة رمز QR للحساب (data URL) */
   qrImage?: string;
   note?: string;
+  /** هل يوجد إفطار / خدمة تنسيق (يُذكر في الطلب) */
+  breakfastText?: string;
+  coordinatorText?: string;
 }
 
 /** طلب عربون رسمي بنفس تصميم عقد الإيجار (صفحة A4 واحدة) */
@@ -130,6 +133,8 @@ export const DepositRequestDocument = forwardRef<HTMLDivElement, { data: Deposit
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 32 }}>
                   <Pair label="الدخول" value={`${data.checkInLabel} · ${data.checkInTime}`} />
                   <Pair label="الخروج" value={`${data.checkOutLabel} · ${data.checkOutTime}`} />
+                  {data.breakfastText && <Pair label="الإفطار" value={data.breakfastText} />}
+                  {data.coordinatorText && <Pair label="خدمة التنسيق" value={data.coordinatorText} />}
                 </div>
               </div>
 

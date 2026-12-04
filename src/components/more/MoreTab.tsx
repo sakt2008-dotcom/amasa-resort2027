@@ -90,6 +90,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
     isAdmin,
     isGuard,
     isCoordinator,
+    isSupervisor,
     isRestrictedMarketer,
     currentMarketer,
     currentCoordinator,
@@ -123,8 +124,8 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
 
   const canManageContracts = isAdmin || canManageMarketers;
   const hasFinancialHubAccess = isAdmin || canViewFinancials || canApprovePayouts;
-  /** المسوّق العادي: يرى ملفه وأموره المالية فقط */
-  const isMarketerView = isRestrictedMarketer;
+  /** المسوّق العادي (والمشرف بلا صلاحيات مالية تنفيذية): يرى ملفه وأموره المالية فقط */
+  const isMarketerView = isRestrictedMarketer || (isSupervisor && !hasFinancialHubAccess);
   const selfGuard = guard;
   const {
     buildId: pwaBuildId,
@@ -175,7 +176,13 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
   const [editContractDate, setEditContractDate] = useState('');
   const [editContractExpiry, setEditContractExpiry] = useState('');
 
-  const targetMarketer = marketers.find((m) => m.id === selectedMarketerId) || currentMarketer || marketers[0] || null;
+  // غير الإدارة لا يرى إلا ملفه هو (لا نعتمد على selectedMarketerId لأنه قد يبقى من حساب سابق)،
+  // والمنسقة/الحارس لا ملف مسوق لهما إطلاقاً
+  const targetMarketer = isAdmin
+    ? marketers.find((m) => m.id === selectedMarketerId) || currentMarketer || marketers[0] || null
+    : isGuard || isCoordinator
+    ? null
+    : currentMarketer;
 
   const openEditModal = () => {
     if (!targetMarketer) return;
@@ -241,7 +248,10 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
     setEditProfileModalOpen(false);
   };
 
-  const currentMarketerBookings = bookings.filter((b) => b.marketerId === targetMarketer?.id);
+  // الإدارة: كشف العمولات يشمل كل المسوقين؛ غير الإدارة: حجوزاته هو فقط
+  const currentMarketerBookings = isAdmin
+    ? bookings.filter((b) => Boolean(b.marketerId))
+    : bookings.filter((b) => b.marketerId === targetMarketer?.id);
   const checkedOutMarketerBookings = currentMarketerBookings.filter((b) => isBookingCheckedOut(b));
   const preCheckoutMarketerBookings = currentMarketerBookings.filter(
     (b) => b.status !== 'cancelled' && !isBookingCheckedOut(b)
@@ -428,7 +438,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
           )}
         </section>
       ) : (
-        hasFinancialHubAccess && (
+        (hasFinancialHubAccess || canViewAdminFeesLedger) && (
         <section className="lux-card p-4 space-y-3">
           <Head title="الأمور المالية" icon={DollarSign} tone="jade" />
           {(isAdmin || canViewFinancials) && (
@@ -438,10 +448,13 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
             <Row icon={CreditCard} tone="sand" title="طلبات الصرف" sub="اعتماد وصرف العمولات" onClick={() => openFinancialHub('payouts')} end={chev} />
           )}
           {(isAdmin || canViewFinancials || canApprovePayouts) && (
-            <Row icon={ShieldCheck} tone="jade" title="عمولة المشرف" sub="الرسوم الإدارية ورسوم الإشراف والنسبة · أمر صرف وإيصال" onClick={() => openFinancialHub('supervisor')} end={chev} />
+            <Row icon={ShieldCheck} tone="jade" title="محفظة المشرف" sub="هامش الربح من كل الحجوزات بعد خروج العميل · أمر صرف وإيصال" onClick={() => openFinancialHub('supervisor')} end={chev} />
           )}
           {(isAdmin || canViewFinancials) && (
             <Row icon={BarChart3} tone="amy" title="التحليل البياني" sub="بين الاستراحات" onClick={() => openFinancialHub('analytics')} end={chev} />
+          )}
+          {(isAdmin || canViewAdminFeesLedger) && (
+            <Row icon={Receipt} tone="ch" title="جدول الرسوم الإدارية" sub="المعاملات المالية" onClick={() => setAdminFeesLedgerOpen(true)} end={chev} />
           )}
         </section>
         )
@@ -509,7 +522,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
             />
             <Infos cols={3} className="relative">
               <Info dark label="التعميمات" value={adminBroadcasts.length} />
-              <Info dark label="المجموعات" value="6" />
+              <Info dark label="الفئات المستهدفة" value={new Set(adminBroadcasts.map((b) => b.targetGroup)).size} />
               <Info dark label="العاجلة" value={adminBroadcasts.filter((b) => b.priority === 'urgent').length} />
             </Infos>
           </section>
@@ -517,18 +530,9 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
           {/* تصنيف: الرسائل والعقود */}
           {(canManageTemplates || onOpenGeminiAI) && (
             <div className="space-y-2">
-              <h4 className="kt-sec">الرسائل والعقود</h4>
+              <h4 className="kt-sec">الرسائل والمساعد</h4>
               <section className="lux-card p-3 space-y-2">
-                {canManageTemplates && (
-                  <Row
-                    icon={MessageSquare}
-                    tone="amy"
-                    title="قوالب الرسائل والعقود"
-                    sub="تعديل صيغ الرسائل"
-                    onClick={() => openTemplatesModal('depositRequest')}
-                    end={chev}
-                  />
-                )}
+
                 {onOpenGeminiAI && (
                   <Row
                     icon={Sparkles}
@@ -577,21 +581,6 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
                   sub="التقارير المالية"
                   onClick={() => setFinancialsModalOpen(true)}
                   end={chev}
-                />
-              )}
-              {(isAdmin || canViewAdminFeesLedger) && (
-                <Row
-                  icon={Receipt}
-                  tone="ch"
-                  title="جدول الرسوم الإدارية"
-                  sub="المعاملات المالية"
-                  onClick={() => setAdminFeesLedgerOpen(true)}
-                  end={
-                    <>
-                      <Tag tone="gold">إدارة</Tag>
-                      {chev}
-                    </>
-                  }
                 />
               )}
               {isAdmin && (
@@ -796,6 +785,21 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
         </section>
       )}
 
+      {/* لغير الإدارة: بطاقة المنسقة الشخصية */}
+      {!isAdmin && isCoordinator && currentCoordinator && (
+        <section className="lux-card p-4 space-y-3.5">
+          <Head title="بيانات المنسقة" icon={PartyPopper} tone="amy" />
+          <Infos cols={2}>
+            <Info label="الاسم" value={currentCoordinator.name} />
+            <Info ltr label="الجوال" value={currentCoordinator.phone || '—'} />
+            <Info label="التخصص" value={currentCoordinator.specialty || '—'} />
+            <Info label="الحالة" value={currentCoordinator.status === 'busy' ? 'مشغولة' : 'متاحة'} />
+            <Info label="المهام المنجزة" value={fmtN(currentCoordinator.completedTasks || 0)} />
+            <Info label="التقييم" value={currentCoordinator.rating ? String(currentCoordinator.rating) : '—'} />
+          </Infos>
+        </section>
+      )}
+
       {/* لغير الإدارة: ملف المسوق وعمولاته */}
       {!isMarketerView && !isAdmin && !isGuard && targetMarketer && (
         <section className="lux-card p-4 space-y-3.5">
@@ -941,7 +945,7 @@ export const MoreTab: React.FC<MoreTabProps> = ({ onOpenRoleSwitcher, onOpenGemi
       {/* كشف حساب العمولات */}
       {financialsModalOpen && (
         <Sheet
-          title="كشف العمولات"
+          title={isAdmin ? 'كشف عمولات كل المسوقين' : 'كشف العمولات'}
           icon={CreditCard}
           tone="jade"
           onClose={() => setFinancialsModalOpen(false)}

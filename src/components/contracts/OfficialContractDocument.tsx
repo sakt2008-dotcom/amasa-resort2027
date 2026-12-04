@@ -7,6 +7,8 @@ export interface OfficialContractDocumentProps {
   property?: Property;
   guards?: Guard[];
   marketers?: Marketer[];
+  /** كل العقارات: لدمج شروط وحدات المجموعة عند حجزها كاملة */
+  allProperties?: Property[];
   dataOverride?: Partial<OfficialContractData>;
   compact?: boolean;
 }
@@ -174,8 +176,8 @@ export const PageFrame: React.FC<{ children: React.ReactNode; code?: string }> =
 );
 
 export const OfficialContractDocument = forwardRef<HTMLDivElement, OfficialContractDocumentProps>(
-  ({ booking, property, guards = [], marketers = [], dataOverride }, ref) => {
-    const baseData = buildOfficialContractData({ booking, property, guards, marketers });
+  ({ booking, property, guards = [], marketers = [], allProperties, dataOverride }, ref) => {
+    const baseData = buildOfficialContractData({ booking, property, guards, marketers, allProperties });
     const data: OfficialContractData = { ...baseData, ...dataOverride };
 
     const innerRef = useRef<HTMLDivElement>(null);
@@ -398,6 +400,12 @@ export const OfficialContractDocument = forwardRef<HTMLDivElement, OfficialContr
                     <div style={{ marginTop: 8, backgroundColor: data.breakfastBanner.included ? C.goldPale : '#F4F3EF', borderRight: `4px solid ${data.breakfastBanner.included ? C.gold : C.muted}`, padding: '6px 14px', fontSize: 12 }}>
                       <strong style={{ color: C.emerald, marginLeft: 6 }}>{data.breakfastBanner.included ? 'الإفطار مشمول:' : 'حالة الإفطار:'}</strong>
                       <span>{data.breakfastBanner.text}</span>
+                    </div>
+                  )}
+                  {data.coordinatorBanner && (
+                    <div style={{ marginTop: 8, backgroundColor: data.coordinatorBanner.included ? C.goldPale : '#F4F3EF', borderRight: `4px solid ${data.coordinatorBanner.included ? C.gold : C.muted}`, padding: '6px 14px', fontSize: 12 }}>
+                      <strong style={{ color: C.emerald, marginLeft: 6 }}>خدمة التنسيق:</strong>
+                      <span>{data.coordinatorBanner.text}</span>
                     </div>
                   )}
                 </div>

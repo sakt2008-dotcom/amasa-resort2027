@@ -1,9 +1,11 @@
-import { findEstateParent, getEstateOptions, isLinkedEstate, getEstateParts, partKey, describeEstateParts, getPartsNightPrice, bookingOccupiesPart, estateBookingBlocksUnit } from '../../lib/propertyUtils';
+import { getEffectiveMedia } from '../../lib/propertyAggregate';
+import { findEstateParent, getEstateOptions, isLinkedEstate, getEstateParts, partKey, describeEstateParts, getPartsNightPrice, bookingOccupiesPart, estateBookingBlocksUnit, getPartsAdminFee } from '../../lib/propertyUtils';
 import { EstateBookingBuilder } from '../shared/EstateBookingBuilder';
 import { EstateOptionsBar } from '../shared/EstateOptionsBar';
 import React, { useRef, useState, useMemo, useEffect } from 'react';
 import {
   CalendarDays,
+  Crown,
   Download,
   Phone,
   Send,
@@ -27,6 +29,8 @@ import {
   Loader2,
   Percent,
   Wallet,
+  Coffee,
+  Eye,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { Booking } from '../../types';
@@ -36,7 +40,8 @@ import { isPdfReceiptUrl, prepareReceiptFileForAppStorage } from '../../lib/book
 import { PrintableContractModal } from '../modals/PrintableContractModal';
 import { PropertySelect } from '../shared/PropertySelect';
 import { DepositRequestPdfPanel, DepositPdfInput } from '../modals/DepositRequestPdfPanel';
-import { Head, Seg, Infos, Info, Acts, Act, Choice, Field, Tool, Tile, Pill, Sheet } from '../ui/kit';
+import { buildCustomerWhatsappUrl, openExternalUrlSafely } from '../../lib/customerLinks';
+import { Head, Seg, Infos, Info, Acts, Act, Choice, Field, Tile, Pill, Sheet, Row, Switch, IconBtn } from '../ui/kit';
 import type { Ico } from '../ui/kit';
 import {
   BOOKING_COMMISSION_SERVICE_RULES,
@@ -60,6 +65,8 @@ export const BookingsTab: React.FC = () => {
     requestDeposit,
     confirmBookingWithReceipt,
     isAdmin,
+    isSupervisor,
+    setActiveTab,
     isRestrictedMarketer,
     canViewCalendar,
     currentMarketerId,
@@ -68,9 +75,21 @@ export const BookingsTab: React.FC = () => {
     canCreateContract,
     canEditDeposit,
     updateWaitingDepositAmount,
+    pendingBookingHoldFocus,
+    setPendingBookingHoldFocus,
+    coordinatorServices,
+    addBooking,
+    marketers,
+    canUseSupervisorBooking,
+    canUseAdminBooking,
   } = useApp();
+  const isSupOnly = isSupervisor && !isAdmin;
 
   const [commissionType, setCommissionType] = useState<'full' | 'partial'>('partial');
+  // إضافات الحجز: الإفطار وطلب التنسيق (تظهر فقط للوحدات التي بها هذه الخدمات)
+  const [withBreakfast, setWithBreakfast] = useState<'yes' | 'no'>('yes');
+  const [withCoordinator, setWithCoordinator] = useState<'yes' | 'no'>('no');
+  const [coordServiceId, setCoordServiceId] = useState<string>('');
   const [year, setYear] = useState<number>(() => new Date().getFullYear());
   const [month, setMonth] = useState<number>(() => new Date().getMonth());
   const [selectedDates, setSelectedDates] = useState<string[]>(() => {
@@ -84,14 +103,12 @@ export const BookingsTab: React.FC = () => {
   const [customerPhone, setCustomerPhone] = useState('05');
   const [customerNationalId, setCustomerNationalId] = useState('');
   const [vehiclePlate, setVehiclePlate] = useState('');
-  const [guestsCountInput, setGuestsCountInput] = useState(() =>
-    selectedProperty.capacity ? String(selectedProperty.capacity) : ''
-  );
-  const [depositAmount, setDepositAmount] = useState<number>(selectedProperty.defaultDeposit || 250);
+  const [guestsCountInput, setGuestsCountInput] = useState('');
+  const [depositAmount, setDepositAmount] = useState<number>(selectedProperty?.defaultDeposit || 250);
 
   // Edit deposit modal
   const [editDepositModalOpen, setEditDepositModalOpen] = useState(false);
-  const [tempDepositValue, setTempDepositValue] = useState<number>(selectedProperty.defaultDeposit || 250);
+  const [tempDepositValue, setTempDepositValue] = useState<number>(selectedProperty?.defaultDeposit || 250);
 
   // Modals for Info / Photos / Location / Contract
   const [infoModalType, setInfoModalType] = useState<'info' | 'photos' | 'location' | 'contract' | null>(null);
@@ -118,12 +135,18 @@ export const BookingsTab: React.FC = () => {
   } | null>(null);
 
   const [viewContractBooking, setViewContractBooking] = useState<Booking | null>(null);
-  const [calendarSize, setCalendarSize] = useState<'compact' | 'normal' | 'large'>('normal');
   const [selectMode, setSelectMode] = useState<'range' | 'multi'>('range');
   const [activeSectionId, setActiveSectionId] = useState<string>('all');
   const [actionToast, setActionToast] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [copiedSentMsg, setCopiedSentMsg] = useState(false);
   const [sharingVideoKey, setSharingVideoKey] = useState<string | null>(null);
+  // ── حجز المشرف / حجز الإدارة: يُنفَّذان من هذه الصفحة بنفس بيانات العميل والأيام والعربون ──
+  const [specialModal, setSpecialModal] = useState<'supervisor' | 'admin' | null>(null);
+  const [supAssigneeId, setSupAssigneeId] = useState('');
+  const [specialTotal, setSpecialTotal] = useState<number>(0);
+  const [specialMargin, setSpecialMargin] = useState<number>(0);
+  const [specialNotes, setSpecialNotes] = useState('');
+  const [specialError, setSpecialError] = useState<string | null>(null);
 
   const showActionToast = (type: 'error' | 'success', text: string) => {
     setActionToast({ type, text });
@@ -131,17 +154,41 @@ export const BookingsTab: React.FC = () => {
   };
 
   const pendingSectionRef = useRef<string | null>(null);
+  const prevSectionPropIdRef = useRef<string | null>(null);
+  const prevDepositPropIdRef = useRef<string | null>(null);
+  const holdPrefillLockPropRef = useRef<string | null>(null);
+  const holdDepositLockPropRef = useRef<string | null>(null);
+  const calendarSectionRef = useRef<HTMLElement | null>(null);
+  const shouldScrollCalendarRef = useRef(false);
 
   useEffect(() => {
+    if (pendingBookingHoldFocus) return;
     if (pendingSectionRef.current) {
       setActiveSectionId(pendingSectionRef.current);
       pendingSectionRef.current = null;
-    } else if (selectedProperty.sections && selectedProperty.sections.length > 0) {
-      setActiveSectionId(selectedProperty.sections[0].id);
-    } else {
-      setActiveSectionId('all');
+      prevSectionPropIdRef.current = selectedPropertyId;
+      return;
     }
-  }, [selectedPropertyId, selectedProperty]);
+    if (holdPrefillLockPropRef.current === selectedPropertyId) {
+      holdPrefillLockPropRef.current = null;
+      prevSectionPropIdRef.current = selectedPropertyId;
+      return;
+    }
+    const propChanged = prevSectionPropIdRef.current !== selectedPropertyId;
+    prevSectionPropIdRef.current = selectedPropertyId;
+    const hasSections = !!(selectedProperty?.sections && selectedProperty.sections.length > 0);
+    const activeValid =
+      activeSectionId === 'all' ||
+      (hasSections && selectedProperty!.sections!.some((s) => s.id === activeSectionId));
+
+    if (propChanged || !activeValid) {
+      if (hasSections) {
+        setActiveSectionId(selectedProperty!.sections![0].id);
+      } else {
+        setActiveSectionId('all');
+      }
+    }
+  }, [selectedPropertyId, selectedProperty, pendingBookingHoldFocus, activeSectionId]);
 
   // العقار = دمج وحدتين أو أكثر: خيارات الحجز = كل وحدة، وكل قسم، وكامل الوحدة
   const mergedParent = useMemo(() => findEstateParent(selectedProperty, properties), [selectedProperty, properties]);
@@ -158,14 +205,93 @@ export const BookingsTab: React.FC = () => {
   };
 
   useEffect(() => {
-    if (selectedProperty.defaultDeposit) {
+    if (pendingBookingHoldFocus) return;
+    if (holdDepositLockPropRef.current === selectedPropertyId) {
+      holdDepositLockPropRef.current = null;
+      prevDepositPropIdRef.current = selectedPropertyId;
+      return;
+    }
+    if (prevDepositPropIdRef.current === selectedPropertyId) return;
+    prevDepositPropIdRef.current = selectedPropertyId;
+    if (selectedProperty?.defaultDeposit) {
       setDepositAmount(selectedProperty.defaultDeposit);
     }
-    setGuestsCountInput(selectedProperty.capacity ? String(selectedProperty.capacity) : '');
-  }, [selectedPropertyId, selectedProperty]);
+    setGuestsCountInput('');
+  }, [selectedPropertyId, selectedProperty, pendingBookingHoldFocus]);
+
+  useEffect(() => {
+    if (!pendingBookingHoldFocus) return;
+    if (pendingBookingHoldFocus.propertyId !== selectedPropertyId) {
+      setSelectedPropertyId(pendingBookingHoldFocus.propertyId);
+      return;
+    }
+
+    const targetDates = [...(pendingBookingHoldFocus.dates || [])].filter(Boolean).sort();
+    const sections = selectedProperty?.sections || [];
+    let resolvedSectionId = 'all';
+    if (sections.length > 0) {
+      const reqSec = pendingBookingHoldFocus.sectionId;
+      if (reqSec && reqSec !== 'all' && sections.some((s) => s.id === reqSec)) {
+        resolvedSectionId = reqSec;
+      } else if (reqSec === 'all') {
+        resolvedSectionId = 'all';
+      } else if (targetDates[0] && dateOverrides[`${selectedPropertyId}_${targetDates[0]}`]?.status === 'waiting_deposit') {
+        resolvedSectionId = 'all';
+      } else {
+        resolvedSectionId = sections[0].id;
+      }
+    }
+
+    holdPrefillLockPropRef.current = selectedPropertyId;
+    holdDepositLockPropRef.current = selectedPropertyId;
+    prevSectionPropIdRef.current = selectedPropertyId;
+    prevDepositPropIdRef.current = selectedPropertyId;
+    pendingSectionRef.current = null;
+
+    setActiveSectionId(resolvedSectionId);
+
+    if (targetDates.length > 0) {
+      const [yStr, mStr] = targetDates[0].split('-');
+      const yNum = Number(yStr);
+      const mNum = Number(mStr);
+      if (!Number.isNaN(yNum) && !Number.isNaN(mNum) && mNum >= 1 && mNum <= 12) {
+        setYear(yNum);
+        setMonth(mNum - 1);
+      }
+      setSelectedDates(targetDates);
+    }
+
+    if (pendingBookingHoldFocus.customerName !== undefined) {
+      setCustomerName(pendingBookingHoldFocus.customerName);
+    }
+    if (pendingBookingHoldFocus.customerPhone) {
+      setCustomerPhone(pendingBookingHoldFocus.customerPhone);
+    }
+    if (typeof pendingBookingHoldFocus.depositAmount === 'number' && pendingBookingHoldFocus.depositAmount > 0) {
+      setDepositAmount(pendingBookingHoldFocus.depositAmount);
+    } else if (selectedProperty.defaultDeposit) {
+      setDepositAmount(selectedProperty.defaultDeposit);
+    }
+    if (pendingBookingHoldFocus.commissionRatePercent) {
+      setCommissionType(normalizeCommissionRatePercent(pendingBookingHoldFocus.commissionRatePercent, 5) === 7 ? 'full' : 'partial');
+    }
+    setGuestsCountInput('');
+    setReceiptFile(null);
+    setReceiptError(null);
+    shouldScrollCalendarRef.current = true;
+    setPendingBookingHoldFocus(null);
+  }, [pendingBookingHoldFocus, selectedPropertyId, selectedProperty, dateOverrides, setSelectedPropertyId, setPendingBookingHoldFocus]);
+
+  useEffect(() => {
+    if (!shouldScrollCalendarRef.current) return;
+    shouldScrollCalendarRef.current = false;
+    window.requestAnimationFrame(() => {
+      calendarSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
 
   const activeSection = useMemo(() => {
-    if (!selectedProperty.sections || selectedProperty.sections.length === 0 || activeSectionId === 'all') {
+    if (!selectedProperty?.sections || selectedProperty.sections.length === 0 || activeSectionId === 'all') {
       return null;
     }
     return selectedProperty.sections.find((s) => s.id === activeSectionId) || null;
@@ -179,7 +305,7 @@ export const BookingsTab: React.FC = () => {
     return `${y}-${m}-${d}`;
   }, [nowTimestamp]);
 
-  const sectionsList = selectedProperty.sections || [];
+  const sectionsList = selectedProperty?.sections || [];
   const isMultiSection = sectionsList.length >= 2;
   const isEstateSelf = isLinkedEstate(selectedProperty);
   const estateAllParts = useMemo(
@@ -207,6 +333,9 @@ export const BookingsTab: React.FC = () => {
 
   const getDateBookingConflict = useMemo(() => {
     return (dateKey: string) => {
+      if (!selectedProperty) {
+        return { isBooked: false, booking: undefined, bookedPropertyName: '', bookingSource: 'direct' as const, reasonText: '' };
+      }
       const isMerged = selectedProperty.isMergedProperty || selectedProperty.mergedConfig?.isMerged;
       const mergeType = selectedProperty.mergedConfig?.mergeType;
       const linkedIds = selectedProperty.mergedConfig?.linkedPropertyIds || selectedProperty.mergedPropertyIds || [];
@@ -347,7 +476,7 @@ export const BookingsTab: React.FC = () => {
 
   const nightsCount = Math.max(1, selectedDates.length);
 
-  const totalPrice = useMemo(() => {
+  const roomTotal = useMemo(() => {
     let sum = 0;
     sortedDates.forEach((d) => {
       const isWk = [4, 5].includes(new Date(`${d}T00:00:00`).getDay());
@@ -365,14 +494,74 @@ export const BookingsTab: React.FC = () => {
       } else if (activeSection) {
         sum += isWk ? activeSection.priceWeekend : activeSection.priceWeekday;
       } else {
-        sum += isWk ? selectedProperty.basePriceWeekend : selectedProperty.basePriceWeekday;
+        sum += isWk ? (selectedProperty?.basePriceWeekend || 0) : (selectedProperty?.basePriceWeekday || 0);
       }
     });
     return sum;
   }, [sortedDates, dateOverrides, selectedPropertyId, selectedProperty, activeSection, isMultiSection, isEstateSelf, selectedParts, properties]);
 
+  // ── الإفطار وطلب التنسيق (تظهر للوحدة التي بها هذه الخدمات فقط) ──
+  const estateUnitProps = isEstateSelf && selectedProperty
+    ? (selectedProperty.mergedPropertyIds || selectedProperty.mergedConfig?.linkedPropertyIds || [])
+        .map((id) => properties.find((p) => p.id === id))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p))
+    : [];
+  const bfSourceProps = isEstateSelf ? estateUnitProps.filter((p) => p.hasBreakfast) : selectedProperty ? [selectedProperty] : [];
+  const bfAvailable = Boolean(
+    !selectedProperty
+      ? false
+      : isEstateSelf
+      ? bfSourceProps.length > 0
+      : activeSection
+      ? activeSection.hasBreakfast ?? selectedProperty.hasBreakfast
+      : selectedProperty.hasBreakfast || (selectedProperty.sections || []).some((s) => s.hasBreakfast)
+  );
+  const coAvailable = Boolean(
+    !selectedProperty
+      ? false
+      : isEstateSelf
+      ? estateUnitProps.some((p) => p.hasCoordinatorServices)
+      : activeSection
+      ? activeSection.hasCoordinatorServices ?? selectedProperty.hasCoordinatorServices
+      : selectedProperty.hasCoordinatorServices || (selectedProperty.sections || []).some((s) => s.hasCoordinatorServices)
+  );
+  const activeCoordServices = (coordinatorServices || []).filter((s) => s.isActive !== false);
+  const chosenCoordService = activeCoordServices.find((s) => s.id === coordServiceId) || activeCoordServices[0];
+
+  // سعر الإفطار لليلة: تخصيص اليوم ثم أسعار صفحة ضبط الأسعار (وسط الأسبوع / الويكند)
+  const breakfastNightlyFor = (prop: typeof selectedProperty, d: string): number => {
+    const ov = dateOverrides[prop.id + '_' + d];
+    if (ov?.breakfastPrice !== undefined) return Number(ov.breakfastPrice) || 0;
+    const isWk = [4, 5].includes(new Date(d + 'T00:00:00').getDay());
+    const bp = prop.breakfastPricing;
+    if (bp) return Number(isWk ? bp.weekend : bp.weekday) || 0;
+    return Number(prop.defaultBreakfastPrice) || 0;
+  };
+  const potentialBreakfastTotal = bfAvailable
+    ? sortedDates.reduce((sum, d) => sum + bfSourceProps.reduce((s2, p) => s2 + breakfastNightlyFor(p, d), 0), 0)
+    : 0;
+  const useBreakfast = bfAvailable && withBreakfast === 'yes';
+  const useCoordinator = coAvailable && withCoordinator === 'yes' && Boolean(chosenCoordService);
+  const breakfastTotal = useBreakfast ? potentialBreakfastTotal : 0;
+  const coordinatorTotal = useCoordinator ? Number(chosenCoordService?.price) || 0 : 0;
+
+  // عند عدم رغبة العميل بالإفطار (withBreakfast === 'no')، يتم خصم قيمة الإفطار من السعر لليله ثم يُحسب صافي السعر الأساسي للإقامة لحساب عمولة المسوق
+  const netRoomTotal = withBreakfast === 'no' ? Math.max(0, roomTotal - potentialBreakfastTotal) : roomTotal;
+  const totalPrice = netRoomTotal + (useBreakfast ? potentialBreakfastTotal : 0) + coordinatorTotal;
+  const commissionBaseTotal = netRoomTotal;
+
+  const bookingExtras = {
+    breakfastOption: useBreakfast ? 'مع الإفطار' : (bfAvailable && withBreakfast === 'no' ? 'بدون فطور' : undefined),
+    breakfastPrice: useBreakfast ? potentialBreakfastTotal : undefined,
+    withoutBreakfast: bfAvailable && withBreakfast === 'no',
+    coordinatorName: useCoordinator ? chosenCoordService?.coordinatorName : undefined,
+    coordinatorService: useCoordinator ? chosenCoordService?.title : undefined,
+    coordinatorPrice: coordinatorTotal || undefined,
+    baseNightlyTotal: commissionBaseTotal,
+  };
+
   const remainingAmount = Math.max(0, totalPrice - depositAmount);
-  const insuranceAmount = selectedProperty.insuranceAmount || 300;
+  const insuranceAmount = selectedProperty?.insuranceAmount || 300;
 
   // Waiting deposit hold on checkInDate
   const currentUnitKey = activeSection
@@ -405,11 +594,13 @@ export const BookingsTab: React.FC = () => {
       ? 'full'
       : 'partial';
 
-  const marketerCommission = calculateCommissionAmount(totalPrice, commissionPercent);
+  const marketerCommission = calculateCommissionAmount(commissionBaseTotal, commissionPercent);
 
   // حساب الرسوم الإدارية الإجمالية للأيام المحددة
   const totalAdminFee = useMemo(() => {
     return sortedDates.reduce((sum, d) => {
+      // حجز مجموعة: تُجمع رسوم كل الوحدات المختارة معاً
+      if (isEstateSelf && selectedParts.length > 0) return sum + getPartsAdminFee(selectedParts, properties, dateOverrides, d);
       const unitKey = activeSection
         ? `${selectedPropertyId}_${activeSection.id}_${d}`
         : `${selectedPropertyId}_${d}`;
@@ -418,14 +609,14 @@ export const BookingsTab: React.FC = () => {
       const dayOfWeek = new Date(d).getDay();
       const isWknd = dayOfWeek === 4 || dayOfWeek === 5;
       const defaultRate = isWknd
-        ? (selectedProperty.administrativeFees?.weekend ?? 150)
-        : (selectedProperty.administrativeFees?.weekday ?? 100);
+        ? (selectedProperty?.administrativeFees?.weekend ?? 150)
+        : (selectedProperty?.administrativeFees?.weekday ?? 100);
       return sum + defaultRate;
     }, 0);
-  }, [sortedDates, activeSection, selectedPropertyId, selectedProperty, dateOverrides]);
+  }, [sortedDates, activeSection, selectedPropertyId, selectedProperty, dateOverrides, isEstateSelf, selectedParts, properties]);
 
   // صافي ربح العقار = السعر الكلي بالتقويم مخصوم منه عمولة المسوق ثم الرسوم الإدارية
-  const propertyNetPayout = Math.max(0, totalPrice - marketerCommission - totalAdminFee);
+  const propertyNetPayout = Math.max(0, roomTotal - marketerCommission - totalAdminFee);
 
   const monthsAr = [
     'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
@@ -455,7 +646,7 @@ export const BookingsTab: React.FC = () => {
 
       const basePrice = activeSection
         ? (isWk ? activeSection.priceWeekend : activeSection.priceWeekday)
-        : (isWk ? selectedProperty.basePriceWeekend : selectedProperty.basePriceWeekday);
+        : (isWk ? (selectedProperty?.basePriceWeekend || 0) : (selectedProperty?.basePriceWeekday || 0));
 
       const price = !activeSection && (isMultiSection || isEstateSelf)
         ? wholeNightPriceFor(dateKey, isWk)
@@ -484,7 +675,7 @@ export const BookingsTab: React.FC = () => {
       let status: 'available' | 'booked' | 'blocked' | 'waiting_deposit' = 'available';
       if (isPast) {
         status = 'blocked';
-      } else if (!selectedProperty.isPublished || (activeSection && activeSection.isAvailable === false)) {
+      } else if (!selectedProperty?.isPublished || (activeSection && activeSection.isAvailable === false)) {
         status = 'blocked';
       } else if (conflict.isBooked) {
         status = 'booked';
@@ -568,10 +759,25 @@ export const BookingsTab: React.FC = () => {
       return;
     }
 
-    // يوم معلّق بعربون: نختار كل أيام الطلب معاً ليُؤكَّد الحجز كاملاً
+    // يوم معلّق بعربون: نختار كل أيام الطلب معاً ونعبّئ بيانات العميل والعربون ليُؤكَّد الحجز فوراً
     const holdGroup = getHoldGroup(dateKey);
     if (holdGroup.length > 0) {
       setSelectedDates(holdGroup);
+      const holdOv =
+        (activeSection ? dateOverrides[`${selectedPropertyId}_${activeSection.id}_${holdGroup[0]}`] : undefined) ||
+        dateOverrides[`${selectedPropertyId}_${holdGroup[0]}`];
+      if (holdOv?.waitingCustomerName) {
+        setCustomerName(holdOv.waitingCustomerName);
+      }
+      if (holdOv?.waitingCustomerPhone) {
+        setCustomerPhone(holdOv.waitingCustomerPhone);
+      }
+      if (typeof holdOv?.waitingDepositAmount === 'number' && holdOv.waitingDepositAmount > 0) {
+        setDepositAmount(holdOv.waitingDepositAmount);
+      }
+      if (holdOv?.waitingCommissionRate) {
+        setCommissionType(normalizeCommissionRatePercent(holdOv.waitingCommissionRate, 5) === 7 ? 'full' : 'partial');
+      }
       return;
     }
 
@@ -643,14 +849,9 @@ export const BookingsTab: React.FC = () => {
 
   // Quick WhatsApp Info
   const sendQuickInfo = () => {
+    const subtitleLine = selectedProperty.subtitle ? `\n• ${selectedProperty.subtitle}` : '';
     const msg = `مرحباً بك أخي الكريم ${customerName || ''}،
-يسرنا تزويدكم بتفاصيل ومواصفات استراحة (${selectedProperty.name}):
-
-🏕️ *المواصفات:*
-• ${selectedProperty.subtitle}
-• السعة: ${selectedProperty.capacity} فرد
-• غرف النوم: ${selectedProperty.bedrooms} | دورات المياه: ${selectedProperty.bathrooms}
-• المساحة: ${selectedProperty.areaM2} م² | المسبح: ${selectedProperty.poolType}
+يسرنا تزويدكم بتفاصيل استراحة (${selectedProperty.name}):${subtitleLine}
 • وقت الدخول: ${selectedProperty.checkInTimeText} | وقت الخروج: ${selectedProperty.checkOutTimeText}
 • سعر الليلة: ${selectedProperty.basePriceWeekday} ر.س (وسط الأسبوع) / ${selectedProperty.basePriceWeekend} ر.س (الويكند)
 • التأمين المسترد: ${insuranceAmount} ريال
@@ -659,31 +860,15 @@ export const BookingsTab: React.FC = () => {
     openWhatsAppMessageModal(msg);
   };
 
-  const propertyVideos = useMemo(() => {
-    const seen = new Set<string>();
-    const list: { title: string; url: string }[] = [];
-    (selectedProperty.videoItems || []).forEach((item, idx) => {
-      const cleanUrl = (item?.url || '').trim();
-      if (cleanUrl && !seen.has(cleanUrl)) {
-        seen.add(cleanUrl);
-        list.push({
-          title: item.title || `فيديو ${selectedProperty.name} ${idx + 1}`,
-          url: cleanUrl,
-        });
-      }
-    });
-    (selectedProperty.videoUrls || []).forEach((rawUrl, idx) => {
-      const cleanUrl = (rawUrl || '').trim();
-      if (cleanUrl && !seen.has(cleanUrl)) {
-        seen.add(cleanUrl);
-        list.push({
-          title: `فيديو ${selectedProperty.name} #${idx + 1}`,
-          url: cleanUrl,
-        });
-      }
-    });
-    return list;
-  }, [selectedProperty]);
+  // وسائط العقار الفعلية: العقار الحاوي (أو الوحدة ذات الأقسام) يدمج وسائط وحداته وأقسامه تلقائياً
+  const effectiveMedia = useMemo(
+    () => (selectedProperty ? getEffectiveMedia(selectedProperty, properties) : { images: [], videos: [] }),
+    [selectedProperty, properties]
+  );
+  const propertyVideos = useMemo(
+    () => effectiveMedia.videos.map((v, idx) => ({ title: v.title || `فيديو ${selectedProperty?.name || ''} ${idx + 1}`, url: v.url })),
+    [effectiveMedia, selectedProperty?.name]
+  );
 
   const handleShareVideoAsFile = async (videoUrl: string, title?: string, key = 'default') => {
     if (sharingVideoKey) return;
@@ -704,7 +889,7 @@ export const BookingsTab: React.FC = () => {
 
   // Quick WhatsApp Photos & Video
   const sendQuickPhotos = () => {
-    const imageLines = (selectedProperty.images || [])
+    const imageLines = effectiveMedia.images
       .map(
         (img, idx) =>
           `• ${
@@ -718,7 +903,7 @@ export const BookingsTab: React.FC = () => {
       .map((v, idx) => `• 🎥 ${v.title || `فيديو ${idx + 1}`}: ${v.url}`);
     const mediaLinks = [...imageLines, ...shareableVideoLines].length
       ? [...imageLines, ...shareableVideoLines].join('\n')
-      : `• رابط الألبوم: ${selectedProperty.coverImage}`;
+      : `• رابط الألبوم: ${selectedProperty.coverImage || ''}`;
 
     const msg = `أهلاً بك أخي الكريم ${customerName || ''}،
 مرفق لكم ألبوم الصور والفيديو لاستراحة (${selectedProperty.name}):
@@ -732,16 +917,19 @@ ${mediaLinks}
 
   // Quick WhatsApp Location
   const sendQuickLocation = () => {
-    const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-      `${selectedProperty.name} ${selectedProperty.location}`
-    )}`;
+    const mapUrl =
+      selectedProperty.googleMapsUrl ||
+      `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+        `${selectedProperty.name} ${selectedProperty.location}`
+      )}`;
+    const locVideo = selectedProperty.locationVideoUrl ? `\n🎥 *فيديو طريق الوصول:*\n${selectedProperty.locationVideoUrl}\n` : '';
     const msg = `مرحباً بك أخي الكريم ${customerName || ''}،
 موقع ولوكيشن استراحة (${selectedProperty.name}):
 
 📍 *العنوان:* ${selectedProperty.location}
 🗺️ *رابط خرائط Google:*
 ${mapUrl}
-
+${locVideo}
 نتمنى لكم رحلة وصول ميسرة وممتعة!`;
     openWhatsAppMessageModal(msg);
   };
@@ -751,18 +939,14 @@ ${mapUrl}
     const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
       `${selectedProperty.name} ${selectedProperty.location}`
     )}`;
+    const subtitleBlock = selectedProperty.subtitle ? `\n🏕️ *معلومات المكان:* ${selectedProperty.subtitle}` : '';
+    const coverLine = selectedProperty.coverImage ? `\n\n📸 *ألبوم الصور:* ${selectedProperty.coverImage}` : '';
     const msg = `مرحباً بك أخي الكريم ${customerName || ''}،
-تفاصيل استراحة (${selectedProperty.name}) الكاملة:
-
-🏕️ *معلومات المكان:* ${selectedProperty.subtitle}
-• السعة: ${selectedProperty.capacity} فرد | غرف النوم: ${selectedProperty.bedrooms}
-• المسبح: ${selectedProperty.poolType}
+تفاصيل استراحة (${selectedProperty.name}) الكاملة:${subtitleBlock}
 • وقت الدخول: ${selectedProperty.checkInTimeText} | وقت الخروج: ${selectedProperty.checkOutTimeText}
 
 📍 *اللوكيشن على خرائط Google:*
-${mapUrl}
-
-📸 *ألبوم الصور:* ${selectedProperty.coverImage}
+${mapUrl}${coverLine}
 
 💰 *الأسعار:* ${totalPrice} ر.س (${nightsCount} ليالي) | التأمين: ${insuranceAmount} ر.س
 يسعدنا تأكيد حجزكم فور تحويل العربون!`;
@@ -771,38 +955,60 @@ ${mapUrl}
 
   // 15-Minute Deposit Request
   const handleRequestDeposit = () => {
-    if (!customerPhone.trim() || customerPhone === '05' || customerPhone.length < 9) {
-      showActionToast('error', 'فضلاً أدخل رقم جوال العميل بصيغة صحيحة (مثال: 0551234567)');
+    if (selectedDates.length === 0) {
+      showActionToast('error', 'اختر يومًا واحدًا على الأقل من التقويم قبل طلب العربون');
       return;
     }
 
-    const { whatsappUrl, message } = requestDeposit({
-      propertyId: selectedPropertyId,
-      dates: selectedDates,
-      customerName: customerName.trim() || 'عميل كريم',
-      customerPhone,
-      depositAmount,
-      totalPrice,
-      nightsCount,
-      marketerId: currentMarketerId,
-      commissionRatePercent: commissionPercent,
-      bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
-      sectionId: isEstateSelf ? undefined : activeSection?.id,
-      sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
-      ...(isEstateSelf ? { estateParts: selectedParts } : {}),
-    });
+    const effectiveName = customerName.trim() || 'عميل كريم';
+    const trimmedPhone = customerPhone.trim();
+    const phoneDigits = trimmedPhone.replace(/\D/g, '');
+    const effectivePhone =
+      trimmedPhone !== '' && trimmedPhone !== '05' && phoneDigits.length >= 9
+        ? trimmedPhone
+        : '';
+
+    let depositResult: { whatsappUrl: string; message: string };
+    try {
+      depositResult = requestDeposit({
+        propertyId: selectedPropertyId,
+        dates: selectedDates,
+        customerName: effectiveName,
+        customerPhone: effectivePhone,
+        depositAmount,
+        totalPrice,
+        nightsCount,
+        marketerId: currentMarketerId,
+        commissionRatePercent: commissionPercent,
+        bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
+        sectionId: isEstateSelf ? undefined : activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        ...bookingExtras,
+      });
+    } catch (err: any) {
+      showActionToast('error', err?.message || 'تعذر طلب العربون على هذه الأيام');
+      return;
+    }
+    const { whatsappUrl, message } = depositResult;
+
+    const opened = openExternalUrlSafely(whatsappUrl);
+    if (opened) {
+      showActionToast('success', 'تم تعليق التواريخ بانتظار العربون وفتح واتساب مباشرة ✓');
+      return;
+    }
 
     setSentMessageData({
       title: 'طلب العربون (مهلة 15 دقيقة) عبر واتساب',
       text: message,
       whatsappUrl,
-      phone: customerPhone,
+      phone: effectivePhone,
       depositPdf: {
         property: selectedProperty,
         sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
         sectionId: isEstateSelf ? undefined : activeSection?.id,
-        customerName: customerName.trim() || 'عميل كريم',
-        customerPhone,
+        customerName: effectiveName,
+        customerPhone: effectivePhone,
         checkInDate,
         checkOutDate,
         nightsCount,
@@ -840,27 +1046,35 @@ ${mapUrl}
     const holdGroup = checkInDate ? getHoldGroup(checkInDate) : [];
     const confirmDates = holdGroup.length > 0 ? [...new Set([...selectedDates, ...holdGroup])].sort() : selectedDates;
 
-    const { booking, whatsappContractUrl, contractText } = confirmBookingWithReceipt({
-      propertyId: selectedPropertyId,
-      dates: confirmDates,
-      customerName: customerName.trim(),
-      customerPhone,
-      depositPaid: depositAmount,
-      totalPrice,
-      remainingAmount,
-      insuranceAmount,
-      receiptFileName: receiptFile.name,
-      receiptDataUrl: receiptFile.dataUrl,
-      marketerId: currentMarketerId,
-      commissionRatePercent: commissionPercent,
-      bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
-      sectionId: activeSection?.id,
-      sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
-      ...(isEstateSelf ? { estateParts: selectedParts } : {}),
-      customerNationalId: customerNationalId.trim() || undefined,
-      vehiclePlate: vehiclePlate.trim() || undefined,
-      guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
-    });
+    let confirmed: ReturnType<typeof confirmBookingWithReceipt>;
+    try {
+      confirmed = confirmBookingWithReceipt({
+        propertyId: selectedPropertyId,
+        dates: confirmDates,
+        customerName: customerName.trim(),
+        customerPhone,
+        depositPaid: depositAmount,
+        totalPrice,
+        remainingAmount,
+        insuranceAmount,
+        receiptFileName: receiptFile.name,
+        ...bookingExtras,
+        receiptDataUrl: receiptFile.dataUrl,
+        marketerId: currentMarketerId,
+        commissionRatePercent: commissionPercent,
+        bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
+        sectionId: activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        customerNationalId: customerNationalId.trim() || undefined,
+        vehiclePlate: vehiclePlate.trim() || undefined,
+        guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
+      });
+    } catch (err: any) {
+      showActionToast('error', err?.message || 'تعذر إصدار العقد');
+      return;
+    }
+    const { booking, whatsappContractUrl, contractText } = confirmed;
 
     setConfirmedContractData({
       booking,
@@ -874,31 +1088,52 @@ ${mapUrl}
 
   // Instant booking & contract creation
   const handleInstantBooking = () => {
+    // البيانات الأساسية قبل إصدار العقد: الأيام + اسم العميل + جوال صحيح + عربون
+    if (selectedDates.length === 0) {
+      showActionToast('error', 'اختر يومًا واحدًا على الأقل من التقويم قبل إصدار العقد');
+      return;
+    }
+    if (!customerName.trim()) {
+      showActionToast('error', 'فضلاً أدخل اسم العميل قبل إصدار العقد');
+      return;
+    }
     if (!isPhoneValid) {
       showActionToast('error', 'فضلاً أدخل رقم جوال العميل لإرسال العقد عبر واتساب');
       return;
     }
+    if (!(depositAmount > 0)) {
+      showActionToast('error', 'فضلاً أدخل مبلغ العربون قبل إصدار العقد');
+      return;
+    }
 
-    const { booking, whatsappContractUrl, contractText } = confirmBookingWithReceipt({
-      propertyId: selectedPropertyId,
-      dates: selectedDates,
-      customerName: customerName.trim() || 'الضيف الكريم',
-      customerPhone,
-      depositPaid: depositAmount,
-      totalPrice,
-      remainingAmount,
-      insuranceAmount,
-      receiptFileName: 'حجز_فوري_معتمد.pdf',
-      marketerId: currentMarketerId,
-      commissionRatePercent: commissionPercent,
-      bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
-      sectionId: activeSection?.id,
-      sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
-      ...(isEstateSelf ? { estateParts: selectedParts } : {}),
-      customerNationalId: customerNationalId.trim() || undefined,
-      vehiclePlate: vehiclePlate.trim() || undefined,
-      guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
-    });
+    let instant: ReturnType<typeof confirmBookingWithReceipt>;
+    try {
+      instant = confirmBookingWithReceipt({
+        propertyId: selectedPropertyId,
+        dates: selectedDates,
+        customerName: customerName.trim(),
+        customerPhone,
+        depositPaid: depositAmount,
+        totalPrice,
+        remainingAmount,
+        insuranceAmount,
+        receiptFileName: 'حجز_فوري_معتمد.pdf',
+        ...bookingExtras,
+        marketerId: currentMarketerId,
+        commissionRatePercent: commissionPercent,
+        bookingType: resolvedBookingType === 'full' ? 'full' : 'partial',
+        sectionId: activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        customerNationalId: customerNationalId.trim() || undefined,
+        vehiclePlate: vehiclePlate.trim() || undefined,
+        guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
+      });
+    } catch (err: any) {
+      showActionToast('error', err?.message || 'تعذر إصدار العقد');
+      return;
+    }
+    const { booking, whatsappContractUrl, contractText } = instant;
 
     setConfirmedContractData({
       booking,
@@ -906,6 +1141,185 @@ ${mapUrl}
       whatsappUrl: whatsappContractUrl,
       bookingNumber: booking.bookingNumber,
     });
+  };
+
+  // ── حجز المشرف / حجز الإدارة ──
+  const supervisorList = (marketers || []).filter((m: any) => m.isSupervisor);
+
+  const openSpecialModal = (kind: 'supervisor' | 'admin') => {
+    setSpecialError(null);
+    setSpecialNotes('');
+    setSpecialTotal(roomTotal);
+    if (kind === 'supervisor') {
+      // هامش المشرف = رسوم كل الوحدات المختارة معاً (في حجز المجموعة تُجمع رسوم الوحدتين)
+      setSpecialMargin(Math.min(roomTotal, totalAdminFee));
+      setSupAssigneeId(!isAdmin && currentMarketer?.id ? currentMarketer.id : supervisorList[0]?.id || '');
+    }
+    setSpecialModal(kind);
+  };
+
+  const validateSpecialCustomer = (): boolean => {
+    if (selectedDates.length === 0) {
+      setSpecialError('اختر يومًا واحدًا على الأقل من التقويم.');
+      return false;
+    }
+    if (!customerName.trim()) {
+      setSpecialError('فضلاً أدخل اسم العميل في قسم «بيانات العميل».');
+      return false;
+    }
+    if (!isPhoneValid) {
+      setSpecialError('فضلاً أدخل رقم جوال العميل بصيغة صحيحة (مثال: 0551234567).');
+      return false;
+    }
+    return true;
+  };
+
+  const handleSupervisorRequestDeposit = () => {
+    if (!validateSpecialCustomer()) return;
+    if (!(depositAmount > 0)) {
+      setSpecialError('فضلاً أدخل مبلغ العربون.');
+      return;
+    }
+    const supKey = supAssigneeId || currentMarketer?.id || 'admin-supervisor';
+    let res: { whatsappUrl: string; message: string };
+    try {
+      res = requestDeposit({
+        propertyId: selectedPropertyId,
+        dates: selectedDates,
+        customerName: customerName.trim(),
+        customerPhone,
+        depositAmount,
+        totalPrice: specialTotal,
+        nightsCount,
+        marketerId: supKey,
+        commissionRatePercent: 0,
+        bookingType: 'supervisor',
+        isSupervisorBooking: true,
+        sectionId: isEstateSelf ? undefined : activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        baseNightlyTotal: specialTotal,
+      });
+    } catch (err: any) {
+      setSpecialError(err?.message || 'تعذر طلب العربون على هذه الأيام');
+      return;
+    }
+    setSpecialModal(null);
+    setSentMessageData({
+      title: 'طلب العربون - حجز المشرف (مهلة 15 دقيقة) عبر واتساب',
+      text: res.message,
+      whatsappUrl: res.whatsappUrl,
+      phone: customerPhone,
+      depositPdf: {
+        property: selectedProperty,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        sectionId: isEstateSelf ? undefined : activeSection?.id,
+        customerName: customerName.trim(),
+        customerPhone,
+        checkInDate,
+        checkOutDate,
+        nightsCount,
+        totalPrice: specialTotal,
+        depositAmount,
+        insuranceAmount,
+      },
+    });
+  };
+
+  const handleSupervisorConfirm = () => {
+    if (!validateSpecialCustomer()) return;
+    if (!receiptFile) {
+      setSpecialError('أرفق إيصال التحويل أولاً ثم أكّد الحجز.');
+      return;
+    }
+    const assignee = supervisorList.find((m: any) => m.id === supAssigneeId) || (!isAdmin ? currentMarketer : null);
+    const supKey = assignee?.id || currentMarketer?.id || 'admin-supervisor';
+    const margin = Math.max(0, Math.min(Number(specialMargin) || 0, specialTotal));
+    const holdGroup = checkInDate ? getHoldGroup(checkInDate) : [];
+    const confirmDates = holdGroup.length > 0 ? [...new Set([...selectedDates, ...holdGroup])].sort() : selectedDates;
+    let confirmed: ReturnType<typeof confirmBookingWithReceipt>;
+    try {
+      confirmed = confirmBookingWithReceipt({
+        propertyId: selectedPropertyId,
+        dates: confirmDates,
+        customerName: customerName.trim(),
+        customerPhone,
+        depositPaid: depositAmount,
+        totalPrice: specialTotal,
+        remainingAmount: Math.max(0, specialTotal - depositAmount),
+        insuranceAmount,
+        receiptFileName: receiptFile.name,
+        receiptDataUrl: receiptFile.dataUrl,
+        marketerId: supKey,
+        commissionRatePercent: 0,
+        bookingType: 'supervisor',
+        isSupervisorBooking: true,
+        supervisorId: supKey,
+        supervisorName: assignee?.name || (isAdmin ? 'الإدارة / Supervisor' : currentMarketer?.name || 'Supervisor'),
+        supervisorFee: margin,
+        supervisorTotalCredit: margin,
+        baseNightlyTotal: specialTotal,
+        sectionId: isEstateSelf ? undefined : activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        customerNationalId: customerNationalId.trim() || undefined,
+        vehiclePlate: vehiclePlate.trim() || undefined,
+        guestsCount: guestsCountInput.trim() && Number(guestsCountInput) > 0 ? Number(guestsCountInput) : undefined,
+        notes: `🛡️ حجز المشرف (بدون نسبة مسوق): هامش الربح ${margin} ر.س لمحفظة المشرف${specialNotes.trim() ? ` | ${specialNotes.trim()}` : ''}`,
+      });
+    } catch (err: any) {
+      setSpecialError(err?.message || 'تعذر تأكيد حجز المشرف');
+      return;
+    }
+    const { booking, whatsappContractUrl, contractText } = confirmed;
+    setConfirmedContractData({ booking, contractText, whatsappUrl: whatsappContractUrl, bookingNumber: booking.bookingNumber });
+    setReceiptFile(null);
+    setSpecialModal(null);
+  };
+
+  const handleAdminSpecialConfirm = () => {
+    if (!validateSpecialCustomer()) return;
+    const total = Math.max(0, Number(specialTotal) || 0);
+    const nightly = nightsCount > 0 ? Math.round(total / nightsCount) : total;
+    try {
+      addBooking({
+        propertyId: selectedPropertyId,
+        propertyName: selectedProperty.name,
+        sectionId: isEstateSelf ? undefined : activeSection?.id,
+        sectionName: isEstateSelf ? estatePartsLabel : activeSection?.name,
+        ...(isEstateSelf ? { estateParts: selectedParts } : {}),
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim(),
+        checkInDate,
+        checkOutDate,
+        nightsCount,
+        nightlyPrice: nightly,
+        totalPrice: total,
+        adminFee: 0,
+        commissionRatePercent: 0,
+        marketerCommission: 0,
+        propertyNetPayout: total,
+        depositPaid: depositAmount,
+        remainingAmount: Math.max(0, total - depositAmount),
+        insuranceAmount,
+        bookingType: 'admin',
+        bookingCategory: 'admin',
+        isAdminBooking: true,
+        customAdminNightlyPrice: nightly,
+        depositReceiptUrl: receiptFile?.dataUrl,
+        depositReceiptName: receiptFile?.name,
+        receiptFileName: receiptFile?.name,
+        receiptDataUrl: receiptFile?.dataUrl,
+        notes: `👑 حجز الإدارة (سعر مباشر: ${total} ر.س - لا رسوم إدارية ولا عمولة مسوق): صافي العقار ${total} ر.س كاملاً${specialNotes.trim() ? ` | ${specialNotes.trim()}` : ''}`,
+        status: 'confirmed',
+      } as any);
+    } catch (err: any) {
+      setSpecialError(err?.message || 'تعذر تأكيد حجز الإدارة');
+      return;
+    }
+    setReceiptFile(null);
+    setSpecialModal(null);
+    showActionToast('success', '✓ تم تأكيد حجز الإدارة بدون رسوم إدارية وبدون عمولة');
   };
 
   const handleBlockSelectedDays = () => {
@@ -923,6 +1337,35 @@ ${mapUrl}
     link.download = `حجز_${selectedProperty.name}.csv`;
     link.click();
   };
+
+  if (!selectedProperty) {
+    return (
+      <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-3 space-y-4 font-['Tajawal',sans-serif]">
+        <section className="lux-card p-5 text-center space-y-3">
+          <p className="text-[16px] font-extrabold">لا توجد عقارات مضافة بعد</p>
+          <p className="kt-note">أضف العقارات والوحدات أولاً لتتمكن من عرض التقويم وتسجيل الحجوزات.</p>
+          <Act
+            tone="ink"
+            label={isAdmin ? 'الانتقال إلى العقار والوحدات' : 'العودة للرئيسية'}
+            onClick={() => setActiveTab(isAdmin ? 'properties' : 'dashboard')}
+          />
+        </section>
+      </div>
+    );
+  }
+
+  // المشرف يستخدم هذه الصفحة لزر «حجز المشرف» فقط (بحسب الصلاحية)
+  if (isSupOnly && !canUseSupervisorBooking) {
+    return (
+      <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-3 space-y-4 font-['Tajawal',sans-serif]">
+        <section className="lux-card p-5 text-center space-y-3">
+          <p className="text-[16px] font-extrabold">زر «حجز المشرف» غير مفعّل لحسابك</p>
+          <p className="kt-note">تواصل مع الإدارة لتفعيل «زر حجز المشرف» من صفحة الصلاحيات.</p>
+          <Act tone="ink" label="العودة للرئيسية" onClick={() => setActiveTab('dashboard')} />
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="pb-28 max-w-3xl mx-auto px-3 sm:px-4 pt-1 space-y-4 font-['Tajawal',sans-serif]">
@@ -1023,44 +1466,77 @@ ${mapUrl}
         </div>
       </section>
 
-      {/* أدوات الإرسال للعميل: 4 بلاطات متساوية */}
+      {/* أدوات الإرسال للعميل: صفوف أفقية متراصة تحت بعضها */}
       <section className="lux-card p-4 space-y-3">
         <Head title="إرسال للعميل" icon={Send} tone="jade" />
-        <div className="kt-g2">
-          <Tool
-            icon={MapPin}
-            title="معلومات المكان"
-            onOpen={() => setInfoModalType('info')}
-            actionLabel="واتساب"
-            actionIcon={Send}
-            onAction={sendQuickInfo}
-          />
-          <Tool
-            icon={Film}
-            title="الفيديو والصور"
-            onOpen={() => setInfoModalType('photos')}
-            actionLabel="واتساب"
-            actionIcon={Send}
-            onAction={sendQuickPhotos}
-          />
-          <Tool
-            icon={MapPin}
-            title="اللوكيشن"
-            tone="saph"
-            onOpen={() => setInfoModalType('location')}
-            actionLabel="واتساب"
-            actionIcon={Send}
-            onAction={sendQuickLocation}
-          />
-          <Tool
-            icon={FileText}
-            title="استعراض العقد"
-            tone="ch"
-            onOpen={() => setInfoModalType('contract')}
-            actionLabel="إرسال PDF"
-            actionIcon={Send}
-            onAction={() => setInfoModalType('contract')}
-          />
+        <div className="kt-stack-3">
+          <div className="kt-row">
+            <button
+              type="button"
+              onClick={() => setInfoModalType('info')}
+              className="flex flex-1 min-w-0 items-center gap-3 text-start cursor-pointer lx-press"
+            >
+              <Tile icon={MapPin} tone="amy" size={38} />
+              <span className="kt-row-t">
+                <span className="kt-row-n">معلومات المكان</span>
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IconBtn icon={Eye} label="عرض معلومات المكان" onClick={() => setInfoModalType('info')} />
+              <Act small tone="jadeS" icon={Send} label="واتساب" onClick={sendQuickInfo} className="w-[96px] shrink-0" />
+            </div>
+          </div>
+
+          <div className="kt-row">
+            <button
+              type="button"
+              onClick={() => setInfoModalType('photos')}
+              className="flex flex-1 min-w-0 items-center gap-3 text-start cursor-pointer lx-press"
+            >
+              <Tile icon={Film} tone="amy" size={38} />
+              <span className="kt-row-t">
+                <span className="kt-row-n">الفيديو والصور</span>
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IconBtn icon={Eye} label="عرض الفيديو والصور" onClick={() => setInfoModalType('photos')} />
+              <Act small tone="jadeS" icon={Send} label="واتساب" onClick={sendQuickPhotos} className="w-[96px] shrink-0" />
+            </div>
+          </div>
+
+          <div className="kt-row">
+            <button
+              type="button"
+              onClick={() => setInfoModalType('location')}
+              className="flex flex-1 min-w-0 items-center gap-3 text-start cursor-pointer lx-press"
+            >
+              <Tile icon={MapPin} tone="saph" size={38} />
+              <span className="kt-row-t">
+                <span className="kt-row-n">اللوكيشن</span>
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IconBtn icon={Eye} label="عرض اللوكيشن" onClick={() => setInfoModalType('location')} />
+              <Act small tone="jadeS" icon={Send} label="واتساب" onClick={sendQuickLocation} className="w-[96px] shrink-0" />
+            </div>
+          </div>
+
+          <div className="kt-row">
+            <button
+              type="button"
+              onClick={() => setInfoModalType('contract')}
+              className="flex flex-1 min-w-0 items-center gap-3 text-start cursor-pointer lx-press"
+            >
+              <Tile icon={FileText} tone="ch" size={38} />
+              <span className="kt-row-t">
+                <span className="kt-row-n">استعراض العقد</span>
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IconBtn icon={Eye} label="معاينة العقد" onClick={() => setInfoModalType('contract')} />
+              <Act small tone="jadeS" icon={Send} label="إرسال PDF" onClick={() => setInfoModalType('contract')} className="w-[96px] shrink-0" />
+            </div>
+          </div>
         </div>
         <Acts cols={2}>
           <Act
@@ -1086,7 +1562,7 @@ ${mapUrl}
       </section>
 
       {/* التقويم */}
-      <section className="lux-card p-4 space-y-4">
+      <section ref={calendarSectionRef} className="lux-card p-4 space-y-4">
         <Seg
           compact
           label="نمط التحديد"
@@ -1097,18 +1573,6 @@ ${mapUrl}
             { id: 'multi', label: 'ليالٍ متعددة' },
           ]}
         />
-        <Seg
-          compact
-          label="حجم التقويم"
-          value={calendarSize}
-          onChange={setCalendarSize}
-          items={[
-            { id: 'compact', label: 'مدمج' },
-            { id: 'normal', label: 'قياسي' },
-            { id: 'large', label: 'كبير' },
-          ]}
-        />
-
         <div className="kt-month">
           <button type="button" onClick={prevMonth} className="kt-nav lx-press" aria-label="الشهر السابق">
             <ChevronRight size={22} strokeWidth={1.8} />
@@ -1122,7 +1586,7 @@ ${mapUrl}
         </div>
 
         {/* Days Header */}
-        <div className="grid grid-cols-7 gap-1.5 text-center">
+        <div className="cal-grid text-center">
           {daysAr.map((d, idx) => (
             <span key={idx} className="text-xs font-bold text-purple-600/70 py-1 truncate">
               {d}
@@ -1131,10 +1595,9 @@ ${mapUrl}
         </div>
 
         {/* Grid Days */}
-        <div className="grid grid-cols-7 gap-1.5 text-center">
+        <div className="cal-grid text-center">
           {daysMatrix.map((item, idx) => {
-            const heightCls =
-              calendarSize === 'compact' ? 'h-12 sm:h-14' : calendarSize === 'large' ? 'h-20 sm:h-24' : 'h-16 sm:h-18';
+            const heightCls = 'cal-cell';
 
             if (!item) {
               return <div key={`empty-${idx}`} className={`${heightCls} rounded-2xl bg-[#FAF8FD]/50`} />;
@@ -1176,7 +1639,7 @@ ${mapUrl}
                 onClick={() => handleDateClick(item.dateKey)}
                 title={tooltip}
                 style={{ touchAction: 'manipulation' }}
-                className={`${heightCls} rounded-2xl border flex flex-col items-center justify-between py-1.5 px-0.5 transition-colors duration-100 select-none ${colorCls} ${
+                className={`${heightCls} border flex flex-col items-center justify-between transition-colors duration-100 select-none ${colorCls} ${
                   item.isPast ? '' : 'cursor-pointer'
                 } ${
                   isSelected
@@ -1184,17 +1647,11 @@ ${mapUrl}
                     : ''
                 }`}
               >
-                <div className="flex items-center justify-between w-full px-1">
-                  <span className={`font-bold ${calendarSize === 'large' ? 'text-base' : 'text-sm'}`}>
-                    {item.dayNum}
-                  </span>
-                  {item.isToday && (
-                    <span className="text-xs bg-purple-600 text-white px-1.5 leading-5 rounded-full font-bold">
-                      اليوم
-                    </span>
-                  )}
+                <div className="flex items-center justify-center gap-0.5 w-full">
+                  <span className="cal-n">{item.dayNum}</span>
+                  {item.isToday && <i className="cal-dot" aria-label="اليوم" />}
                 </div>
-                <span className="font-mono leading-none truncate max-w-full px-0.5 text-xs font-bold">
+                <span className="cal-v font-mono">
                   {label}
                 </span>
               </div>
@@ -1225,9 +1682,93 @@ ${mapUrl}
             <span>محدد</span>
           </div>
         </div>
+        <Act
+          tone="line"
+          label="مسح التحديد"
+          title="مسح الأيام المحددة"
+          disabled={selectedDates.length === 0}
+          onClick={() => setSelectedDates([])}
+        />
       </section>
 
+      {/* الإفطار وطلب التنسيق: تظهر فقط للوحدة التي بها إفطار أو خدمات تنسيق */}
+      {(bfAvailable || coAvailable) && (
+        <section className="lux-card p-4 space-y-3">
+          <Head title="إضافات الحجز" icon={CalendarDays} />
+          {bfAvailable && (
+            <Row
+              icon={Coffee}
+              tone="sand"
+              title="شامل الإفطار"
+              sub={
+                withBreakfast === 'yes'
+                  ? breakfastTotal > 0
+                    ? `مشمول (${breakfastTotal} ر.س لـ ${nightsCount} ليلة)`
+                    : 'مشمول — حدد مبلغ الإفطار في ضبط الأسعار'
+                  : potentialBreakfastTotal > 0
+                  ? `بدون إفطار (يُخصم ${potentialBreakfastTotal} ر.س)`
+                  : 'بدون إفطار'
+              }
+              end={
+                <Switch
+                  on={withBreakfast === 'yes'}
+                  label="شامل الإفطار"
+                  onChange={(on) => setWithBreakfast(on ? 'yes' : 'no')}
+                />
+              }
+            />
+          )}
+          {coAvailable && (
+            <div className="space-y-2.5">
+              <Row
+                icon={Sparkles}
+                tone="garn"
+                title="إضافة خدمة"
+                sub={
+                  withCoordinator === 'yes'
+                    ? chosenCoordService
+                      ? `${chosenCoordService.title} · ${chosenCoordService.price} ر.س`
+                      : 'اختر الخدمة المطلوبة'
+                    : 'غير مفعلة'
+                }
+                end={
+                  <Switch
+                    on={withCoordinator === 'yes'}
+                    label="إضافة خدمة"
+                    onChange={(on) => setWithCoordinator(on ? 'yes' : 'no')}
+                  />
+                }
+              />
+              {withCoordinator === 'yes' && (
+                <div className="kt-sub">
+                  {activeCoordServices.length > 0 ? (
+                    <>
+                      <select
+                        aria-label="نوع خدمة التنسيق"
+                        className="kt-input"
+                        value={chosenCoordService?.id || ''}
+                        onChange={(e) => setCoordServiceId(e.target.value)}
+                      >
+                        {activeCoordServices.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.title} · {s.price} ر.س
+                          </option>
+                        ))}
+                      </select>
+                      {chosenCoordService && <p className="kt-note">المنسقة: {chosenCoordService.coordinatorName}</p>}
+                    </>
+                  ) : (
+                    <p className="kt-note">لا توجد خدمات تنسيق مضافة. أضف نوع الخدمة وسعرها من لوحة المنسقات في الملف الشخصي.</p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* نوع الحجز لحساب عمولة المسوق */}
+      {!isSupOnly && (
       <section className="lux-card p-4 space-y-3">
         <Head title="نوع الحجز والعمولة" icon={Percent} tone="ch" />
         <Seg
@@ -1245,6 +1786,7 @@ ${mapUrl}
           {BOOKING_COMMISSION_SERVICE_RULES[commissionPercent === 7 ? 'full' : 'partial'].description}
         </p>
       </section>
+      )}
 
       {/* الملخص المالي */}
       <section className="lux-card p-4 space-y-3">
@@ -1257,7 +1799,7 @@ ${mapUrl}
         </Infos>
         {isRestrictedMarketer ? (
           <Infos cols={2}>
-            <Info label="سعر الليلة" value={`${nightsCount > 0 ? Math.round(totalPrice / nightsCount) : totalPrice} ر.س`} />
+            <Info label="سعر الليلة" value={`${nightsCount > 0 ? Math.round(roomTotal / nightsCount) : roomTotal} ر.س`} />
             <Info hi label={`العمولة ${commissionPercent}%`} value={`${marketerCommission} ر.س`} />
           </Infos>
         ) : (
@@ -1268,7 +1810,7 @@ ${mapUrl}
               <Info label="صافي المالك" value={`${propertyNetPayout}`} hi />
             </Infos>
             <p className="kt-note text-center">
-              الصافي = {totalPrice} − {marketerCommission} (عمولة) − {totalAdminFee} (رسوم)
+              الصافي = {roomTotal} − {marketerCommission} (عمولة) − {totalAdminFee} (رسوم)
             </p>
           </>
         )}
@@ -1310,6 +1852,7 @@ ${mapUrl}
       )}
 
       {/* حجز جديد */}
+      {!isSupOnly && (
       <section className="lux-card p-4 space-y-4">
         <Head
           title="حجز جديد"
@@ -1402,7 +1945,6 @@ ${mapUrl}
           tone="gold"
           icon={Clock}
           label="طلب العربون (مهلة 15 دقيقة)"
-          disabled={!isPhoneValid}
           onClick={handleRequestDeposit}
         />
 
@@ -1453,6 +1995,38 @@ ${mapUrl}
 
         <Act tone="ink" icon={Sparkles} label="حجز فوري وإصدار العقد" onClick={handleInstantBooking} />
       </section>
+      )}
+
+      {/* حجز المشرف / حجز الإدارة (يظهران حسب الصلاحيات) */}
+      {(canUseSupervisorBooking || canUseAdminBooking) && (
+        <section className="lux-card p-4 space-y-3">
+          <Head title="حجز المشرف والإدارة" icon={Crown} tone="ch" />
+          <p className="kt-note">
+            يستخدمان نفس بيانات العميل والأيام والعربون أعلاه${isEstateSelf ? ' وأجزاء العقار المختارة' : ''}. بعد الحجز أرسل للعميل بيانات الوحدة واللوكيشن والفيديو من قسم «إرسال للعميل».
+          </p>
+          <Acts cols={canUseSupervisorBooking && canUseAdminBooking ? 2 : 1}>
+            {canUseAdminBooking && (
+              <Act
+                tone="ink"
+                icon={Crown}
+                label="حجز الإدارة"
+                title="حجز الإدارة (سعر مباشر مخصص بدون رسوم أو عمولة)"
+                onClick={() => openSpecialModal('admin')}
+              />
+            )}
+            {canUseSupervisorBooking && (
+              <Act
+                tone="soft"
+                className="kt-pink"
+                icon={Wallet}
+                label={`حجز المشرف · ربح ${Math.min(roomTotal, totalAdminFee)} ر.س`}
+                title="حجز المشرف: هامش الربح يذهب لمحفظة المشرف بدون نسبة مسوق"
+                onClick={() => openSpecialModal('supervisor')}
+              />
+            )}
+          </Acts>
+        </section>
+      )}
 
       {/* معلومات / صور / لوكيشن */}
       {infoModalType && infoModalType !== 'contract' && (
@@ -1488,13 +2062,6 @@ ${mapUrl}
             <>
               {selectedProperty.subtitle && <p className="kt-note" style={{ fontSize: 13.5 }}>{selectedProperty.subtitle}</p>}
               <Infos cols={2}>
-                <Info label="السعة" value={`${selectedProperty.capacity} فرد`} />
-                <Info label="غرف النوم" value={selectedProperty.bedrooms} />
-                <Info label="دورات المياه" value={selectedProperty.bathrooms} />
-                <Info label="المساحة" value={`${selectedProperty.areaM2} م²`} />
-                <Info label="المسبح" value={selectedProperty.poolType} wide />
-              </Infos>
-              <Infos cols={2}>
                 <Info label="وقت الدخول" value={selectedProperty.checkInTimeText} />
                 <Info label="وقت الخروج" value={selectedProperty.checkOutTimeText} />
                 <Info label="التأمين المسترد" value={`${insuranceAmount} ر.س`} wide />
@@ -1505,7 +2072,12 @@ ${mapUrl}
           {infoModalType === 'photos' && (
             <>
               <div className="grid grid-cols-2 gap-2">
-                {(selectedProperty.images || [selectedProperty.coverImage]).map((img, idx) => (
+                {(effectiveMedia.images.length
+                  ? effectiveMedia.images
+                  : selectedProperty.coverImage
+                  ? [selectedProperty.coverImage]
+                  : []
+                ).map((img, idx) => (
                   <div
                     key={idx}
                     className="h-28 rounded-2xl overflow-hidden"
@@ -1590,7 +2162,7 @@ ${mapUrl}
             guestsCount:
               guestsCountInput.trim() && Number(guestsCountInput) > 0
                 ? Number(guestsCountInput)
-                : selectedProperty.capacity,
+                : 0,
             checkInDate,
             checkOutDate,
             nightsCount,
@@ -1623,6 +2195,111 @@ ${mapUrl}
           onClose={() => setConfirmedContractData(null)}
           title={`تم اعتماد الحجز وتوليد العقد الرسمي - ${confirmedContractData.bookingNumber}`}
         />
+      )}
+
+      {/* نافذة حجز المشرف / حجز الإدارة */}
+      {specialModal && (
+        <Sheet
+          title={specialModal === 'supervisor' ? 'حجز المشرف' : 'حجز الإدارة'}
+          icon={specialModal === 'supervisor' ? Wallet : Crown}
+          tone="sand"
+          onClose={() => setSpecialModal(null)}
+          footer={
+            specialModal === 'supervisor' ? (
+              <Acts cols={2}>
+                <Act tone="gold" icon={Clock} label="طلب العربون" onClick={handleSupervisorRequestDeposit} />
+                <Act tone="jade" icon={CheckCircle2} label="تأكيد حجز المشرف" onClick={handleSupervisorConfirm} />
+              </Acts>
+            ) : (
+              <Acts cols={2}>
+                <Act tone="line" label="إلغاء" onClick={() => setSpecialModal(null)} />
+                <Act tone="jade" icon={CheckCircle2} label="تأكيد حجز الإدارة" onClick={handleAdminSpecialConfirm} />
+              </Acts>
+            )
+          }
+        >
+          <Infos cols={2}>
+            <Info
+              label="العقار"
+              value={isEstateSelf ? estatePartsLabel : activeSection ? `${selectedProperty.name} (${activeSection.name})` : selectedProperty.name}
+              wide
+            />
+            <Info label="الدخول" value={checkInDate} ltr />
+            <Info label="الخروج" value={checkOutDate} ltr />
+            <Info label="العميل" value={customerName.trim() || '—'} />
+            <Info label="الجوال" value={customerPhone} ltr />
+          </Infos>
+          <p className="kt-note">لتعديل اسم العميل أو الجوال أو الأيام أغلق النافذة وعدّلها في الصفحة.</p>
+
+          {specialModal === 'supervisor' && (
+            <Field label="المشرف المستفيد من الهامش">
+              {isAdmin ? (
+                <select value={supAssigneeId} onChange={(e) => setSupAssigneeId(e.target.value)} className="kt-input">
+                  {supervisorList.length === 0 && <option value="">لا يوجد مشرفون</option>}
+                  {supervisorList.map((m: any) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input readOnly value={currentMarketer?.name || ''} className="kt-input" />
+              )}
+            </Field>
+          )}
+
+          <Field label={`إجمالي الإقامة لكل الليالي (${nightsCount} ليلة) ر.س`}>
+            <input
+              type="number"
+              value={specialTotal}
+              onChange={(e) => setSpecialTotal(Math.max(0, Number(e.target.value) || 0))}
+              dir="rtl"
+              className="kt-input font-mono font-bold"
+            />
+          </Field>
+
+          {specialModal === 'supervisor' ? (
+            <>
+              <Field label={`هامش المشرف = رسوم ${isEstateSelf ? 'الوحدات المختارة معاً' : 'الوحدة'} (ر.س)`}>
+                <input
+                  type="number"
+                  value={specialMargin}
+                  onChange={(e) => setSpecialMargin(Math.max(0, Number(e.target.value) || 0))}
+                  dir="rtl"
+                  className="kt-input font-mono font-bold"
+                />
+              </Field>
+              <Infos cols={2}>
+                <Info label="الرسوم المحتسبة للأيام" value={`${totalAdminFee} ر.س`} />
+                <Info label="صافي المالك" value={`${Math.max(0, specialTotal - Math.min(specialMargin, specialTotal))} ر.س`} hi />
+              </Infos>
+            </>
+          ) : (
+            <p className="kt-note">حجز الإدارة: بدون رسوم إدارية وبدون عمولة مسوق، وكامل المبلغ صافي للعقار.</p>
+          )}
+
+          <Field label="العربون (ر.س)">
+            <input
+              type="number"
+              value={depositAmount}
+              onChange={(e) => setDepositAmount(Math.max(0, Number(e.target.value)))}
+              disabled={!canEditDeposit && !isAdmin}
+              dir="rtl"
+              className="kt-input font-mono font-bold disabled:opacity-60"
+            />
+          </Field>
+          <Field label="ملاحظات (اختياري)">
+            <input type="text" value={specialNotes} onChange={(e) => setSpecialNotes(e.target.value)} dir="rtl" className="kt-input" />
+          </Field>
+
+          <label className="kt-file">
+            <Paperclip size={20} strokeWidth={1.8} />
+            <span>{receiptFile?.name || (specialModal === 'supervisor' ? 'إرفاق إيصال التحويل (مطلوب للتأكيد)' : 'إرفاق إيصال التحويل (اختياري)')}</span>
+            <input type="file" accept="image/*,application/pdf" className="hidden" onChange={(e) => handleReceiptChange(e.target.files?.[0])} />
+          </label>
+          {receiptError && <p className="text-[12px] text-rose-700 font-bold">{receiptError}</p>}
+          {specialError && <p className="text-[12.5px] text-rose-700 font-bold">{specialError}</p>}
+        </Sheet>
       )}
 
       {/* نص الرسالة المرسلة للعميل */}
@@ -1666,9 +2343,13 @@ ${mapUrl}
               onChange={(e) => {
                 const nextPhone = e.target.value;
                 setCustomerPhone(nextPhone);
-                const clean = nextPhone.replace(/\D/g, '').replace(/^0/, '966');
-                const nextUrl = `https://wa.me/${clean}?text=${encodeURIComponent(sentMessageData.text)}`;
-                setSentMessageData({ ...sentMessageData, phone: nextPhone, whatsappUrl: nextUrl });
+                const digits = nextPhone.replace(/\D/g, '');
+                const validPhone =
+                  nextPhone.trim() !== '' && nextPhone.trim() !== '05' && digits.length >= 9
+                    ? nextPhone.trim()
+                    : '';
+                const nextUrl = buildCustomerWhatsappUrl(validPhone, sentMessageData.text);
+                setSentMessageData({ ...sentMessageData, phone: validPhone, whatsappUrl: nextUrl });
               }}
               placeholder="05xxxxxxxx"
               dir="ltr"

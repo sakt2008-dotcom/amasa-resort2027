@@ -20,6 +20,7 @@ import {
 import {
   BkHead,
   BkTop,
+  BkServiceTags,
   ContactList,
   EmptyBox,
   FilePick,
@@ -33,10 +34,11 @@ import {
   fmtN,
   nightsText,
 } from './DashboardCards';
-import React, { useState, useMemo, Suspense } from 'react';
+import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
 import {
   RotateCcw,
   Plus,
+  CalendarDays,
   Search,
   Users,
   Eye,
@@ -69,6 +71,7 @@ import {
   Percent,
   ShieldAlert,
   ChevronDown,
+  ChevronLeft,
   Home,
   Copy,
   Settings,
@@ -77,8 +80,10 @@ import {
   Receipt,
   LogIn,
   LogOut,
+  Edit3,
 } from 'lucide-react';
-import { useApp } from '../../context/AppContext';
+import { useApp, fillTemplate } from '../../context/AppContext';
+import { INITIAL_TEMPLATES } from '../../data/mock';
 import { Booking } from '../../types';
 import { buildCustomerCallUrl, buildCustomerWhatsappUrl, openExternalUrlSafely } from '../../lib/customerLinks';
 import {
@@ -96,12 +101,37 @@ import {
   resolveBookingCommissionType,
   normalizeCommissionRatePercent,
   BOOKING_COMMISSION_SERVICE_RULES,
+  isBookingCheckedOut,
 } from '../../lib/financials';
+import { resolveBankInfo } from '../../lib/propertyUtils';
 
 interface GuardActionModalData {
   kind: 'arrive' | 'insrecv' | 'exit' | 'insret' | 'remrecv';
   booking: Booking;
 }
+
+const PAYMENT_TEMPLATE_TAGS = [
+  { tag: '{اسم_العميل}', label: 'اسم العميل' },
+  { tag: '{اسم_العقار}', label: 'اسم العقار' },
+  { tag: '{رقم_الحجز}', label: 'رقم الحجز' },
+  { tag: '{المبلغ_المتبقي}', label: 'المتبقي' },
+  { tag: '{مبلغ_التأمين}', label: 'التأمين' },
+  { tag: '{المجموع_المطلوب}', label: 'الإجمالي المطلوب' },
+  { tag: '{اسم_البنك}', label: 'البنك' },
+  { tag: '{اسم_الحساب}', label: 'المستفيد' },
+  { tag: '{رقم_الآيبان}', label: 'الآيبان' },
+  { tag: '{اسم_الحارس}', label: 'اسم الحارس' },
+  { tag: '{رقم_الإدارة}', label: 'واتساب الإدارة' },
+];
+
+const CHECKOUT_TEMPLATE_TAGS = [
+  { tag: '{اسم_العميل}', label: 'اسم العميل' },
+  { tag: '{اسم_العقار}', label: 'اسم العقار' },
+  { tag: '{وقت_الخروج}', label: 'وقت الخروج' },
+  { tag: '{مبلغ_التأمين}', label: 'التأمين' },
+  { tag: '{اسم_الحارس}', label: 'اسم الحارس' },
+  { tag: '{رقم_الإدارة}', label: 'واتساب الإدارة' },
+];
 
 export const DashboardTab: React.FC = () => {
   const {
@@ -119,7 +149,10 @@ export const DashboardTab: React.FC = () => {
     setBookingModalOpen,
     setSelectedPropertyId,
     setActiveTab,
+    openDepositHoldInCalendar,
     updateBookingStatus,
+    cancelBooking,
+    deleteBooking,
     isAdmin,
     isGuard,
     isRestrictedMarketer,
@@ -156,7 +189,13 @@ export const DashboardTab: React.FC = () => {
     guardReturnInsurance,
     sendRefundReceiptToCustomer,
     isSupervisor,
+    refreshFromServer,
+    messageTemplates,
+    updateMessageTemplates,
   } = useApp();
+
+  const [upcomingDashModalOpen, setUpcomingDashModalOpen] = useState(false);
+  const [waitingDashModalOpen, setWaitingDashModalOpen] = useState(false);
 
   const effectiveGuard = guard;
   // المسوّق العادي يرى عملاءه الذين حجز لهم فقط مهما كانت الصلاحيات
@@ -164,9 +203,18 @@ export const DashboardTab: React.FC = () => {
   const hasAdminDashboardActions = isAdmin || canApprovePayouts;
   /** الإدارة والمشرف يتجاوزان التسلسل وينوبان عن أي طرف */
   const canOverride = isAdmin || isSupervisor;
+  const myMarketerIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (currentMarketerId) ids.add(currentMarketerId.trim());
+    if (currentMarketer?.id) ids.add(currentMarketer.id.trim());
+    return ids;
+  }, [currentMarketerId, currentMarketer?.id]);
+  const myMarketerName = currentMarketer?.name?.trim() || '';
+
   /** حجز يخص المسوق الحالي */
   const isMineAsMarketer = (bk: Booking) =>
-    bk.marketerId === currentMarketerId || (!!currentMarketer && bk.marketerName === currentMarketer.name);
+    (!!bk.marketerId && myMarketerIds.has(bk.marketerId.trim())) ||
+    (!!myMarketerName && bk.marketerName?.trim() === myMarketerName);
   /** إجراءات المسوق على الحجز: مسوق الحجز نفسه فقط، أو الإدارة/المشرف */
   const canActAsBookingMarketer = (bk: Booking) => canOverride || (isRestrictedMarketer && isMineAsMarketer(bk));
   const denyMarketerAction = (bk: Booking): boolean => {
@@ -179,6 +227,7 @@ export const DashboardTab: React.FC = () => {
   const [guardConfirm, setGuardConfirm] = useState<GuardActionModalData | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [selectedBookingForDetails, setSelectedBookingForDetails] = useState<Booking | null>(null);
+  const [bookingAdminAction, setBookingAdminAction] = useState<{ mode: 'cancel' | 'delete'; booking: Booking } | null>(null);
   const [printableContractBooking, setPrintableContractBooking] = useState<Booking | null>(null);
   const [detailsTitle, setDetailsTitle] = useState('تفاصيل الحجز');
 
@@ -193,14 +242,46 @@ export const DashboardTab: React.FC = () => {
 
   // إنهاء الحجز مع رفع إيصال التأمين
   const [finishBookingModal, setFinishBookingModal] = useState<Booking | null>(null);
-  const [finishReceiptFile, setFinishReceiptFile] = useState<{ name: string; dataUrl: string } | null>(null);
-  const [finishFileError, setFinishFileError] = useState<string | null>(null);
+  const [boardTabRequest, setBoardTabRequest] = useState<{ tab: 'in' | 'out' | 'track'; n: number } | undefined>(undefined);
+  const openBoardTab = (t: 'in' | 'out' | 'track') => {
+    setBoardTabRequest({ tab: t, n: Date.now() });
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      document.querySelectorAll('main, [data-scroll-root]').forEach((el) => (el as HTMLElement).scrollTo?.({ top: 0, behavior: 'smooth' }));
+    } catch {
+      /* لا شيء */
+    }
+  };
+  const [breakfastInfoBooking, setBreakfastInfoBooking] = useState<Booking | null>(null);
+  const [coordinatorInfoBooking, setCoordinatorInfoBooking] = useState<Booking | null>(null);
+  const [guardReceiptFile, setGuardReceiptFile] = useState<{ name: string; dataUrl: string } | null>(null);
+  const [guardReceiptError, setGuardReceiptError] = useState<string | null>(null);
   const [finishNotes, setFinishNotes] = useState<string>('');
 
   // 1. تذكير الحجز الترحيبي للعميل (الأيقونة الأولى)
   const [welcomeReminderBooking, setWelcomeReminderBooking] = useState<Booking | null>(null);
   const [welcomeReminderCustomText, setWelcomeReminderCustomText] = useState<string>('');
   const [copiedWelcome, setCopiedWelcome] = useState(false);
+
+  // تذكير الدفع: رسالة من المسوق إلى العميل لإكمال المتبقي
+  const [paymentReminderBooking, setPaymentReminderBooking] = useState<Booking | null>(null);
+  const [paymentReminderText, setPaymentReminderText] = useState<string>('');
+  const [copiedPaymentReminder, setCopiedPaymentReminder] = useState(false);
+  const [showPaymentTemplateEditor, setShowPaymentTemplateEditor] = useState(false);
+  const [tempPaymentTemplate, setTempPaymentTemplate] = useState('');
+
+  // تذكير الخروج: رسالة من المسوقة إلى العميل
+  const [reminderModalBooking, setReminderModalBooking] = useState<Booking | null>(null);
+  const [customReminderMsg, setCustomReminderMsg] = useState<string>('');
+  const [copiedCheckoutReminder, setCopiedCheckoutReminder] = useState(false);
+  const [showCheckoutTemplateEditor, setShowCheckoutTemplateEditor] = useState(false);
+  const [tempCheckoutTemplate, setTempCheckoutTemplate] = useState('');
+
+  // نافذة إدارة قوالب اللوحة العلوية (الإدارة فقط)
+  const [dashTemplatesModalOpen, setDashTemplatesModalOpen] = useState(false);
+  const [dashTemplateTab, setDashTemplateTab] = useState<'payment' | 'checkout'>('payment');
+  const [tempDashPaymentTpl, setTempDashPaymentTpl] = useState('');
+  const [tempDashCheckoutTpl, setTempDashCheckoutTpl] = useState('');
 
   // 2. سداد وتحصيل المتبقي (الأيقونة الثانية)
   const [remainingPaymentBooking, setRemainingPaymentBooking] = useState<Booking | null>(null);
@@ -278,9 +359,6 @@ export const DashboardTab: React.FC = () => {
   const [guardDamagePhotos, setGuardDamagePhotos] = useState<{ name: string; dataUrl: string }[]>([]);
   const [guardInspectionError, setGuardInspectionError] = useState<string | null>(null);
 
-  // Marketer Checkout Reminder Modal State (رسالة تذكير بالخروج تقوم المسوقة بذلك)
-  const [reminderModalBooking, setReminderModalBooking] = useState<Booking | null>(null);
-  const [customReminderMsg, setCustomReminderMsg] = useState<string>('');
 
   // Filter & search
   const [activeFilter, setActiveFilter] = useState<'all' | 'arrivals' | 'departures' | 'tracking'>('all');
@@ -395,6 +473,57 @@ export const DashboardTab: React.FC = () => {
     );
   }, [bookings, hasAllBookingsAccess, isGuard, effectiveGuard.assignedPropertyId, effectiveGuard.assignedPropertyIds, currentMarketerId, currentMarketer]);
 
+  const upcomingBookingsDashboard = useMemo(() => {
+    return roleFilteredBookings.filter((b) => b.status !== 'cancelled' && b.checkOutDate >= todayStr && !isBookingCheckedOut(b));
+  }, [roleFilteredBookings, todayStr]);
+
+  const waitingDepositHoldsDashboard = useMemo(() => {
+    const list: Array<{
+      propertyId: string;
+      sectionId?: string;
+      dates: string[];
+      name: string;
+      phone: string;
+      amount: number;
+      expiresAt: number;
+    }> = [];
+    const seenKeys = new Set<string>();
+
+    Object.entries(dateOverrides).forEach(([k, ov]) => {
+      if (ov?.status === 'waiting_deposit' && ov.waitingDepositExpiresAt && ov.waitingDepositExpiresAt > nowTimestamp) {
+        const [propId, maybeSecOrDate, maybeDate] = k.split('_');
+        const dateKey = maybeDate || maybeSecOrDate;
+        const sectionId = maybeDate ? maybeSecOrDate : undefined;
+        const groupKey = `${propId}_${sectionId || 'all'}_${ov.waitingCustomerPhone || ''}`;
+        if (!seenKeys.has(groupKey)) {
+          seenKeys.add(groupKey);
+          list.push({
+            propertyId: propId,
+            sectionId,
+            dates: [dateKey],
+            name: ov.waitingCustomerName || 'عميل منتظر',
+            phone: ov.waitingCustomerPhone || '',
+            amount: ov.waitingDepositAmount || 250,
+            expiresAt: ov.waitingDepositExpiresAt,
+          });
+        } else {
+          const existing = list.find((item) => `${item.propertyId}_${item.sectionId || 'all'}_${item.phone}` === groupKey);
+          if (existing && !existing.dates.includes(dateKey)) {
+            existing.dates.push(dateKey);
+            existing.dates.sort();
+          }
+        }
+      }
+    });
+    return list;
+  }, [dateOverrides, nowTimestamp]);
+
+  const waitingDepositBookingsDashboard = useMemo(() => {
+    return roleFilteredBookings.filter((b) => b.status === 'waiting_deposit' && b.checkOutDate >= todayStr);
+  }, [roleFilteredBookings, todayStr]);
+
+  const totalWaitingDashboard = waitingDepositHoldsDashboard.length + waitingDepositBookingsDashboard.length;
+
   // Tracking Bookings: support 'all' vs 'todayDepartures'
   const trackingBookings = useMemo(() => {
     let list = roleFilteredBookings.filter((b) => b.status !== 'cancelled');
@@ -429,7 +558,7 @@ export const DashboardTab: React.FC = () => {
       b.customerName.toLowerCase().includes(term) ||
       b.customerPhone.includes(term) ||
       b.propertyName.toLowerCase().includes(term) ||
-      (b.marketerName && b.marketerName.toLowerCase().includes(term))
+      Boolean(b.marketerName && b.marketerName.toLowerCase().includes(term))
     );
   };
 
@@ -613,11 +742,7 @@ export const DashboardTab: React.FC = () => {
 
   const handleMarketerSendCheckoutReminder = (bk: Booking) => {
     if (denyMarketerAction(bk)) return;
-    const res = sendCheckoutReminder(bk.id);
-    if (res.whatsappUrl) {
-      openExternalUrlSafely(res.whatsappUrl);
-    }
-    showToast(`تم إرسال [تذكير بالخروج] عبر واتساب للعميل (${bk.customerName}) وتنبيهه لتفادي خصم التأمين ✓`);
+    openCheckoutReminderModal(bk);
   };
 
   const handleGuardApproveCleanlinessAndExit = (bk: Booking) => {
@@ -635,7 +760,7 @@ export const DashboardTab: React.FC = () => {
     setMarketerReceiptFile(null);
     setMarketerFileError(null);
     setMarketerWelcomeCustomText(
-      `أهلاً وسهلاً بك أخي الكريم ${bk.customerName} في ${bk.propertyName} 🌿 يسعدنا ويشرفنا استقبالكم اليوم، ونتمنى لكم أوقاتاً ممتعة وسعيدة. لأي استفسار أو خدمة طوال إقامتكم نحن والحارس (${guard?.name || 'أبو راشد'}) بخدمتكم دائماً.`
+      `أهلاً وسهلاً بك أخي الكريم ${bk.customerName} في ${bk.propertyName} 🌿 يسعدنا ويشرفنا استقبالكم اليوم، ونتمنى لكم أوقاتاً ممتعة وسعيدة. لأي استفسار أو خدمة طوال إقامتكم نحن والحارس (${guard?.name || 'الحارس'}) بخدمتكم دائماً.`
     );
   };
 
@@ -666,14 +791,14 @@ export const DashboardTab: React.FC = () => {
       // تسليم المبلغ كاش: يرسل إشعار للحارس للذهاب لاستلام المبلغ وسعر المبلغ المتبقي
       notifyGuardForCashPayment({ bookingId: bk.id });
       setMarketerPaymentModalBooking(null);
-      showToast(`تم إرسال إشعار عاجل للحارس (${guard?.name || 'أبو راشد'}) بالتوجه لاستلام المبلغ المتبقي (${bk.remainingAmount} ر.س) كاش ✓`);
+      showToast(`تم إرسال إشعار عاجل للحارس (${guard?.name || 'الحارس'}) بالتوجه لاستلام المبلغ المتبقي (${bk.remainingAmount} ر.س) كاش ✓`);
     }
   };
 
   const sendWelcomeMessageWhatsApp = (bk: Booking, customMsg?: string) => {
     const text =
       customMsg ||
-      `أهلاً وسهلاً بك أخي الكريم ${bk.customerName} في ${bk.propertyName} 🌿 يسعدنا ويشرفنا استقبالكم اليوم، ونتمنى لكم أوقاتاً ممتعة وسعيدة. لأي استفسار أو خدمة طوال إقامتكم نحن والحارس (${guard?.name || 'أبو راشد'}) بخدمتكم دائماً.`;
+      `أهلاً وسهلاً بك أخي الكريم ${bk.customerName} في ${bk.propertyName} 🌿 يسعدنا ويشرفنا استقبالكم اليوم، ونتمنى لكم أوقاتاً ممتعة وسعيدة. لأي استفسار أو خدمة طوال إقامتكم نحن والحارس (${guard?.name || 'الحارس'}) بخدمتكم دائماً.`;
     openExternalUrlSafely(buildCustomerWhatsappUrl(bk.customerPhone, text));
     showToast('تم فتح محادثة واتساب لإرسال رسالة الترحيب للعميل');
   };
@@ -710,7 +835,8 @@ export const DashboardTab: React.FC = () => {
   const openWelcomeReminderModal = (bk: Booking) => {
     if (denyMarketerAction(bk)) return;
     const prop = properties.find((p) => p.id === bk.propertyId);
-    const checkInTime = prop?.checkInTimeText || 'الساعة 5:00 عصراً';
+    const bankInfo = resolveBankInfo(prop, bk.sectionId, properties);
+    const checkInTime = prop?.checkInTimeText || 'الساعة ٥ م';
     const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
     const defaultText = `أهلاً وسهلاً بك أخي الكريم ${bk.customerName} في (${bk.propertyName}) 🌿
 يسعدنا ويشرفنا استقبالكم اليوم، ونود تذكيركم بتفاصيل موعد الدخول وتجهيز المكان:
@@ -720,16 +846,92 @@ export const DashboardTab: React.FC = () => {
 • مبلغ التأمين المسترد: ${bk.insuranceAmount} ر.س (على نفس الحساب)
 
 🏦 بيانات الحساب البنكي المعتمد للتحويل:
-• اسم البنك: ${prop?.bankName || 'مصرف الراجحي'}
-• المستفيد: ${prop?.accountHolder || 'AMASA RESORT'}
+• اسم البنك: ${bankInfo.bankName || prop?.bankName || 'مصرف الراجحي'}
+• المستفيد: ${bankInfo.accountHolder || prop?.accountHolder || '—'}
 • رقم الآيبان (IBAN):
-${prop?.iban || 'SA0380000201608010998877'}
+${bankInfo.iban || prop?.iban || 'لم تُدخل الإدارة الآيبان بعد'}
 
-نتمنى لكم إقامة سعيدة وممتعة! لأي استفسار نحن والحارس (${propGuard?.name || 'أبو راشد'}) بخدمتكم دائماً ✨`;
+نتمنى لكم إقامة سعيدة وممتعة! لأي استفسار نحن والحارس (${propGuard?.name || 'الحارس'}) بخدمتكم دائماً ✨`;
 
     setWelcomeReminderBooking(bk);
     setWelcomeReminderCustomText(defaultText);
     setCopiedWelcome(false);
+  };
+
+  const buildPaymentReminderMessage = (bk: Booking, templateText?: string) => {
+    const prop = properties.find((p) => p.id === bk.propertyId) || properties[0];
+    const bankInfo = resolveBankInfo(prop, bk.sectionId, properties);
+    const totalRequired = (bk.remainingAmount || 0) + (bk.insurancePaymentMethod ? 0 : bk.insuranceAmount);
+    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || effectiveGuard;
+    const guardName = prop?.assignedGuardName || propGuard?.name || 'حارس الشاليه';
+    const rawTpl = templateText || messageTemplates.paymentCompletion || INITIAL_TEMPLATES.paymentCompletion;
+    return fillTemplate(rawTpl, {
+      customerName: bk.customerName,
+      propertyName: bk.propertyName || prop?.name,
+      bookingNumber: bk.bookingNumber || bk.id,
+      remainingAmount: bk.remainingAmount,
+      insuranceAmount: bk.insuranceAmount,
+      totalRequired,
+      bankName: bankInfo.bankName || prop?.bankName || 'مصرف الراجحي',
+      accountHolder: bankInfo.accountHolder || prop?.accountHolder || '—',
+      iban: bankInfo.iban || prop?.iban || 'لم تُدخل الإدارة الآيبان بعد',
+      guardName,
+      checkInDate: bk.checkInDate,
+      checkOutDate: bk.checkOutDate,
+      checkInTime: prop?.checkInTimeText,
+      checkOutTime: prop?.checkOutTimeText,
+      nightsCount: bk.nightsCount,
+      totalPrice: bk.totalPrice,
+      depositAmount: bk.depositPaid,
+      customerPhone: bk.customerPhone,
+      businessPhone: '0550000000',
+    });
+  };
+
+  const buildCheckoutReminderMessage = (bk: Booking, templateText?: string) => {
+    const prop = properties.find((p) => p.id === bk.propertyId) || properties[0];
+    const rawTpl = templateText || messageTemplates.checkoutReminder || INITIAL_TEMPLATES.checkoutReminder;
+    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || effectiveGuard;
+    const guardName = prop?.assignedGuardName || propGuard?.name || 'الحارس';
+    return fillTemplate(rawTpl, {
+      customerName: bk.customerName,
+      propertyName: bk.propertyName || prop?.name,
+      bookingNumber: bk.bookingNumber || bk.id,
+      checkOutTime: prop?.checkOutTimeText || 'الساعة 2 م',
+      insuranceAmount: bk.insuranceAmount || prop?.insuranceAmount || 500,
+      guardName,
+      customerPhone: bk.customerPhone,
+      checkInDate: bk.checkInDate,
+      checkOutDate: bk.checkOutDate,
+      remainingAmount: bk.remainingAmount,
+      businessPhone: '0550000000',
+    });
+  };
+
+  // تذكير الدفع: رسالة من المسوق إلى العميل تفيد بإكمال المتبقي والتأمين
+  const openPaymentReminderModal = (bk: Booking) => {
+    if (denyMarketerAction(bk)) return;
+    const rawTpl = messageTemplates.paymentCompletion || INITIAL_TEMPLATES.paymentCompletion;
+    const text = buildPaymentReminderMessage(bk, rawTpl);
+
+    setPaymentReminderBooking(bk);
+    setPaymentReminderText(text);
+    setTempPaymentTemplate(rawTpl);
+    setShowPaymentTemplateEditor(false);
+    setCopiedPaymentReminder(false);
+  };
+
+  // تذكير الخروج: رسالة من المسوقة إلى العميل
+  const openCheckoutReminderModal = (bk: Booking) => {
+    if (denyMarketerAction(bk)) return;
+    const rawTpl = messageTemplates.checkoutReminder || INITIAL_TEMPLATES.checkoutReminder;
+    const text = buildCheckoutReminderMessage(bk, rawTpl);
+
+    setReminderModalBooking(bk);
+    setCustomReminderMsg(text);
+    setTempCheckoutTemplate(rawTpl);
+    setShowCheckoutTemplateEditor(false);
+    setCopiedCheckoutReminder(false);
   };
 
   // الأيقونة الثانية: المتبقي
@@ -782,7 +984,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
 
   const getRemainingCashGuardText = (bk: Booking) => {
     const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
-    return `السلام عليكم يا ${propGuard?.name || 'أبو راشد'}، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى التوجه واستلام المبلغ المتبقي كاش وقدره (${bk.remainingAmount} ر.س) وتأكيده بالنظام.${remainingPaymentNotes ? ` ملاحظات: ${remainingPaymentNotes}` : ''}`;
+    return `السلام عليكم يا ${propGuard?.name || 'الحارس'}، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى التوجه واستلام المبلغ المتبقي كاش وقدره (${bk.remainingAmount} ر.س) وتأكيده بالنظام.${remainingPaymentNotes ? ` ملاحظات: ${remainingPaymentNotes}` : ''}`;
   };
 
   // الأيقونة الثالثة: التأمين
@@ -839,7 +1041,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
   const getInsuranceCashGuardText = (bk: Booking) => {
     const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
     const amount = insuranceActionCashAmount || bk.insuranceAmount;
-    return `السلام عليكم يا ${propGuard?.name || 'أبو راشد'}، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى التوجه واستلام مبلغ التأمين كاش وقدره (${amount} ر.س) وتأكيده بالنظام.${insuranceActionNotes ? ` ملاحظات: ${insuranceActionNotes}` : ''}`;
+    return `السلام عليكم يا ${propGuard?.name || 'الحارس'}، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى التوجه واستلام مبلغ التأمين كاش وقدره (${amount} ر.س) وتأكيده بالنظام.${insuranceActionNotes ? ` ملاحظات: ${insuranceActionNotes}` : ''}`;
   };
 
   // مؤشر حالة الوصول: أداة سريعة
@@ -910,30 +1112,24 @@ ${prop?.iban || 'SA0380000201608010998877'}
     const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
     const deduction = bk.insuranceDeductionAmount || 0;
     const refundAmount = Math.max(0, bk.insuranceAmount - deduction);
-    return `السلام عليكم يا ${propGuard?.name || 'أبو راشد'}، بخصوص مغادرة اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى تسليم مبلغ التأمين كاش للنزيل وقدره (${refundAmount} ر.س) عند الخروج.${refundNotes ? ` ملاحظات: ${refundNotes}` : ''}`;
+    return `السلام عليكم يا ${propGuard?.name || 'الحارس'}، بخصوص مغادرة اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}): يرجى تسليم مبلغ التأمين كاش للنزيل وقدره (${refundAmount} ر.س) عند الخروج.${refundNotes ? ` ملاحظات: ${refundNotes}` : ''}`;
   };
 
   // إنهاء الحجز مع خيار رفع إيصال التأمين
   const openFinishBookingModal = (bk: Booking) => {
     setFinishBookingModal(bk);
     setFinishPercent(resolveBookingCommissionType(bk) === 'full' ? 7 : 5);
-    setFinishReceiptFile(
-      bk.insuranceRefundReceiptUrl
-        ? { name: bk.insuranceRefundReceiptName || 'إيصال التأمين المسترد', dataUrl: bk.insuranceRefundReceiptUrl }
-        : null
-    );
-    setFinishFileError(null);
     setFinishNotes('');
   };
 
-  const handleFinishReceiptChange = async (file?: File) => {
-    setFinishFileError(null);
+  const handleGuardReceiptChange = async (file?: File) => {
+    setGuardReceiptError(null);
     if (!file) return;
     try {
       const prepared = await prepareReceiptFileForAppStorage(file);
-      setFinishReceiptFile(prepared);
+      setGuardReceiptFile(prepared);
     } catch (err: any) {
-      setFinishFileError(err?.message || 'تعذر تجهيز ملف الإيصال للحفظ.');
+      setGuardReceiptError(err?.message || 'تعذر تجهيز ملف الإيصال للحفظ.');
     }
   };
 
@@ -945,8 +1141,6 @@ ${prop?.iban || 'SA0380000201608010998877'}
     }
     finishBookingAndReturnInsurance({
       bookingId: finishBookingModal.id,
-      receiptName: finishReceiptFile?.name,
-      receiptDataUrl: finishReceiptFile?.dataUrl,
       notes: finishNotes,
     });
     setFinishBookingModal(null);
@@ -990,20 +1184,22 @@ ${prop?.iban || 'SA0380000201608010998877'}
     showToast(`تم تأكيد استلام التأمين (${targetBooking.insuranceAmount} ر.س) وإرسال إشعار فوري للحارس والإدارة بنجاح ✓`);
   };
 
-  const getWhatsAppCustomerUrl = (phone: string, name: string, prop: string) => {
+  const getWhatsAppCustomerUrl = (phone: string, name: string, prop: string, propertyId?: string) => {
+    const inTimeLabel = (propertyId ? properties.find((p) => p.id === propertyId)?.checkInTimeText : '') || 'الساعة ٥ م';
     let clean = phone.replace(/[^0-9]/g, '');
     if (clean.startsWith('0')) clean = '966' + clean.substring(1);
     else if (!clean.startsWith('966')) clean = '966' + clean;
-    const text = `أهلاً بك أخي الكريم ${name}، يسعدنا استقبالكم اليوم في ${prop} الساعة 5 م. ونتمنى لكم إقامة ممتعة وسعيدة. لأي استفسار أو مساعدة نحن بخدمتكم دائماً.`;
+    const text = `أهلاً بك أخي الكريم ${name}، يسعدنا استقبالكم اليوم في ${prop} (${inTimeLabel}). ونتمنى لكم إقامة ممتعة وسعيدة. لأي استفسار أو مساعدة نحن بخدمتكم دائماً.`;
     return `https://wa.me/${clean}?text=${encodeURIComponent(text)}`;
   };
 
   const getWhatsAppGuardUrl = (bk: Booking) => {
-    let clean = (guard?.phone || '0598881234').replace(/[^0-9]/g, '');
+    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
+    let clean = (propGuard?.phone || '').replace(/[^0-9]/g, '');
     if (clean.startsWith('0')) clean = '966' + clean.substring(1);
-    else if (!clean.startsWith('966')) clean = '966' + clean;
-    const text = `السلام عليكم يا أبو راشد (${guard?.name || 'حارس الاستراحة'})، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}). حبيت أتابع معك موعد وصول النزيل وتجهيز الاستراحة واستلام التأمين (${bk.insuranceAmount} ريال).`;
-    return `https://wa.me/${clean}?text=${encodeURIComponent(text)}`;
+    else if (clean && !clean.startsWith('966')) clean = '966' + clean;
+    const text = `السلام عليكم ${propGuard?.name || 'حارس الاستراحة'}، بخصوص حجز اليوم في ${bk.propertyName} للعميل ${bk.customerName} (جوال: ${bk.customerPhone}). حبيت أتابع معك موعد وصول النزيل وتجهيز الاستراحة واستلام التأمين (${bk.insuranceAmount} ريال).`;
+    return clean ? `https://wa.me/${clean}?text=${encodeURIComponent(text)}` : `https://wa.me/?text=${encodeURIComponent(text)}`;
   };
 
   const getWhatsAppAdminUrl = (bk: Booking) => {
@@ -1018,6 +1214,12 @@ ${prop?.iban || 'SA0380000201608010998877'}
     setGuardDamageDesc('');
     setGuardDamagePhotos([]);
     setGuardInspectionError(null);
+    setGuardReceiptFile(
+      bk.insuranceRefundReceiptUrl
+        ? { name: bk.insuranceRefundReceiptName || 'إيصال التأمين المسترد', dataUrl: bk.insuranceRefundReceiptUrl }
+        : null
+    );
+    setGuardReceiptError(null);
   };
 
   const handleDamagePhotoUpload = (files: FileList | null) => {
@@ -1059,6 +1261,10 @@ ${prop?.iban || 'SA0380000201608010998877'}
         setGuardInspectionError('يرجى كتابة وصف موجز للعبث أو الأضرار المرصودة بالاستراحة.');
         return;
       }
+      if (!guardDamagePhotos || guardDamagePhotos.length === 0) {
+        setGuardInspectionError('يرجى إرفاق صور الأضرار قبل تأكيد الخصم.');
+        return;
+      }
     }
 
     guardReturnInsurance({
@@ -1067,6 +1273,8 @@ ${prop?.iban || 'SA0380000201608010998877'}
       deductionAmount: guardInspectionResult === 'deduction' ? guardDeductionAmount : 0,
       damageDescription: guardInspectionResult === 'deduction' ? guardDamageDesc : undefined,
       damagePhotos: guardInspectionResult === 'deduction' ? guardDamagePhotos : undefined,
+      receiptName: guardReceiptFile?.name,
+      receiptDataUrl: guardReceiptFile?.dataUrl,
     });
 
     setGuardInspectionBooking(null);
@@ -1079,8 +1287,8 @@ ${prop?.iban || 'SA0380000201608010998877'}
 
   const openMarketerReminderModal = (bk: Booking) => {
     const prop = properties.find((p) => p.id === bk.propertyId);
-    const checkOutTime = prop?.checkOutTimeText || 'الساعة 2:00 ظهراً';
-    const defaultText = `السلام عليكم ورحمة الله وبركاته، أخي الكريم ${bk.customerName} 🌿 نود تذكيركم بموعد تسجيل الخروج اليوم من (${bk.propertyName}) في تمام ${checkOutTime}، وتسليم المفتاح للحارس (${guard?.name || 'أبو راشد'}) لمعاينة الاستراحة واسترداد مبلغ التأمين (${bk.insuranceAmount} ر.س). شاكرين لكم وممتنين لاختياركم لنا.`;
+    const checkOutTime = prop?.checkOutTimeText || 'الساعة ٢ م';
+    const defaultText = `السلام عليكم ورحمة الله وبركاته، أخي الكريم ${bk.customerName} 🌿 نود تذكيركم بموعد تسجيل الخروج اليوم من (${bk.propertyName}) في تمام ${checkOutTime}، وتسليم المفتاح للحارس (${guard?.name || 'الحارس'}) لمعاينة الاستراحة واسترداد مبلغ التأمين (${bk.insuranceAmount} ر.س). شاكرين لكم وممتنين لاختياركم لنا.`;
     setReminderModalBooking(bk);
     setCustomReminderMsg(defaultText);
   };
@@ -1096,15 +1304,19 @@ ${prop?.iban || 'SA0380000201608010998877'}
     showToast(`تم إرسال تذكير الخروج للنزيل (${bk.customerName}) عبر واتساب المسوقة بنجاح ✓`);
   };
 
-  const getWhatsAppDirectUrl = (phone: string, name: string, prop: string, type: 'arrival' | 'departure') => {
+  const getWhatsAppDirectUrl = (phone: string, name: string, prop: string, type: 'arrival' | 'departure', propertyId?: string) => {
+    // مواعيد الدخول والخروج تختلف من عقار لآخر: تُقرأ من العقار نفسه
+    const propRecord = propertyId ? properties.find((p) => p.id === propertyId) : undefined;
+    const inTimeLabel = propRecord?.checkInTimeText || 'الساعة ٥ م';
+    const outTimeLabel = propRecord?.checkOutTimeText || 'الساعة ٢ م';
     let clean = phone.replace(/[^0-9]/g, '');
     if (clean.startsWith('0')) clean = '966' + clean.substring(1);
     else if (!clean.startsWith('966')) clean = '966' + clean;
 
     const text =
       type === 'arrival'
-        ? `أهلاً بك أخي الكريم ${name}، يسعدنا استقبالكم اليوم في ${prop} الساعة 5 م. ونتمنى لكم إقامة ممتعة وسعيدة. لأي استفسار نحن بخدمتكم دائماً.`
-        : `أهلاً بك أخي الكريم ${name}، نأمل أن تكونوا قضيتم أوقاتاً ممتعة في ${prop}. نود تذكيركم بموعد المغادرة الساعة 2 م، وسيتم تسليم مبلغ التأمين عند الخروج. شكراً لكم.`;
+        ? `أهلاً بك أخي الكريم ${name}، يسعدنا استقبالكم اليوم في ${prop} (${inTimeLabel}). ونتمنى لكم إقامة ممتعة وسعيدة. لأي استفسار نحن بخدمتكم دائماً.`
+        : `أهلاً بك أخي الكريم ${name}، نأمل أن تكونوا قضيتم أوقاتاً ممتعة في ${prop}. نود تذكيركم بموعد المغادرة (${outTimeLabel})، وسيتم تسليم مبلغ التأمين عند الخروج. شكراً لكم.`;
 
     return `https://wa.me/${clean}?text=${encodeURIComponent(text)}`;
   };
@@ -1157,34 +1369,17 @@ ${prop?.iban || 'SA0380000201608010998877'}
       fn();
     };
 
-  const renderArrivalCard = (bk: Booking, key: string) => {
+  /** صف الإجراءات (وصول / المتبقي / التأمين / إيصالات) — يُعرض أسفل المسار في تبويب «دخول اليوم» */
+  const renderArrivalSteps = (bk: Booking) => {
     const stages = getBookingStages(bk);
-    const isExpanded = Boolean(expandedBookingIds[key]);
-    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
-    const isHamran = bk.propertyId === 'hamran' || bk.propertyName.includes('حمران');
     const isPaidInFull = bk.remainingAmount <= 0;
     const insPendingCash = Boolean(bk.insurancePendingCashCollection && !bk.insuranceReceivedCash && !bk.cashInsuranceConfirmedByGuard);
     const isInsurancePaid = !insPendingCash && Boolean(bk.insuranceReceivedCash || bk.insurancePaymentMethod || stages.isInsurancePaid);
     const remPendingCash = Boolean(bk.remainingPendingCashCollection && bk.remainingAmount > 0);
     const arrived = Boolean(bk.guestArrived || bk.arrivalConfirmedAt);
-    const hasBreakfast = !(bk.withoutBreakfast || (!bk.breakfastOption && !bk.breakfastPrice));
-    const hasCoord = Boolean(bk.coordinatorName || bk.coordinatorService);
-    const payCount = receiptsOf(bk, ['deposit', 'remaining']).length;
-    const insCount = receiptsOf(bk, ['insurance']).length;
+    const allReceiptsCount = receiptsOf(bk, ['deposit', 'remaining', 'insurance']).length;
 
     return (
-      <div key={key} className="kt-bk">
-        <BkTop bk={bk} todayStr={todayStr} />
-        {isHamran && (
-          <ServicesStrip
-            hasBreakfast={hasBreakfast}
-            breakfastText={`${bk.breakfastOption || 'فطور شامي فاخر'}${bk.breakfastPrice ? ` · ${fmtN(bk.breakfastPrice)} ر.س` : ''}`}
-            hasCoordinator={hasCoord}
-            coordinatorText={`${bk.coordinatorName || 'المنسقة'}${bk.coordinatorService ? ` · ${bk.coordinatorService}` : ''}`}
-          />
-        )}
-        <StageTrack bk={bk} todayStr={todayStr} stages={stages} />
-
         <ActSteps
           items={[
             {
@@ -1199,6 +1394,19 @@ ${prop?.iban || 'SA0380000201608010998877'}
                 else setGuardConfirm({ kind: 'arrive', booking: bk });
               }),
               title: 'تأكيد وصول النزيل (الحارس)',
+            },
+            {
+              key: 'pay-rem',
+              label: 'تذكير الدفع',
+              value: isPaidInFull ? 'مسدد ✓' : 'للعميل',
+              icon: Bell,
+              tone: 'sand',
+              done: isPaidInFull,
+              onClick: gate({ allow: 'marketer', booking: bk, waitMsg: 'تذكير الدفع من مسوق الحجز أو الإدارة' }, () => {
+                if (isPaidInFull) return showToast('تم سداد المتبقي ✓');
+                openPaymentReminderModal(bk);
+              }),
+              title: 'رسالة من المسوق إلى العميل لإكمال سداد المتبقي',
             },
             {
               key: 'bal',
@@ -1239,40 +1447,46 @@ ${prop?.iban || 'SA0380000201608010998877'}
               title: 'التأمين: إيصال تحويل / كاش للحارس',
             },
             {
-              key: 'rc-pay',
-              label: 'إيصالات',
-              value: `الدفع ${payCount}/2`,
+              key: 'rc',
+              label: 'الإيصالات',
+              value: `${allReceiptsCount}/3`,
               icon: Wallet,
               tone: 'violet',
-              done: payCount > 0,
-              onClick: () => openReceiptGroup(bk, ['deposit', 'remaining'], 'إيصالات الدفع (العربون والمتبقي)'),
-              title: 'نسخة إيصال العربون والمتبقي',
-            },
-            {
-              key: 'rc-ins',
-              label: 'إيصال',
-              value: insCount > 0 ? 'التأمين ✓' : 'التأمين ✕',
-              icon: Receipt,
-              tone: 'violet',
-              done: insCount > 0,
-              onClick: () => openReceiptGroup(bk, ['insurance'], 'إيصال التأمين'),
-              title: 'نسخة إيصال التأمين',
+              done: allReceiptsCount > 0,
+              onClick: () => {
+                if (!canActAsBookingMarketer(bk)) return showToast('الإيصالات لمسوق الحجز والإدارة والمشرف فقط');
+                openReceiptGroup(bk, ['deposit', 'remaining', 'insurance'], 'الإيصالات (العربون والمتبقي والتأمين)');
+              },
+              title: 'إيصال العربون وإيصال دفع المتبقي وإيصال التأمين (للعرض: مسوق الحجز والإدارة والمشرف)',
             },
           ]}
         />
+    );
+  };
 
+  /** «التواصل والتفاصيل» (شريط منسدل) — يُعرض أسفل أزرار الإجراءات في تبويب «دخول اليوم» */
+  const renderArrivalContact = (bk: Booking) => {
+    const key = bk.id ? `arr-${bk.id}` : `arr-${bk.bookingNumber}`;
+    const isExpanded = Boolean(expandedBookingIds[key]);
+    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
+
+    return (
         <Acc
           icon={<Phone size={20} strokeWidth={1.8} />}
           title="التواصل والتفاصيل"
           open={isExpanded}
           onToggle={() => toggleBookingExpanded(key)}
         >
+          <Infos cols={2}>
+            <Info ltr label="تاريخ الدخول" value={bk.checkInDate} />
+            <Info ltr label="تاريخ الخروج" value={bk.checkOutDate} />
+          </Infos>
           <ContactList
             customerName={bk.customerName}
             customerTel={`tel:${bk.customerPhone}`}
-            customerWa={getWhatsAppCustomerUrl(bk.customerPhone, bk.customerName, bk.propertyName)}
-            guardName={propGuard?.name || 'أبو راشد'}
-            guardTel={`tel:${propGuard?.phone || '0598881234'}`}
+            customerWa={getWhatsAppCustomerUrl(bk.customerPhone, bk.customerName, bk.propertyName, bk.propertyId)}
+            guardName={propGuard?.name || 'الحارس'}
+            guardTel={propGuard?.phone ? `tel:${propGuard.phone}` : ''}
             guardWa={getWhatsAppGuardUrl(bk)}
             adminTel="tel:0500000001"
             adminWa={getWhatsAppAdminUrl(bk)}
@@ -1288,206 +1502,49 @@ ${prop?.iban || 'SA0380000201608010998877'}
             }}
           />
         </Acc>
+    );
+  };
+
+  const renderArrivalCard = (bk: Booking, key: string) => {
+    const stages = getBookingStages(bk);
+    const isExpanded = Boolean(expandedBookingIds[key]);
+    const propGuard = guardsList?.find((g) => g.assignedPropertyId === bk.propertyId) || guard;
+    const isHamran = bk.propertyId === 'hamran' || bk.propertyName.includes('حمران');
+    const isPaidInFull = bk.remainingAmount <= 0;
+    const insPendingCash = Boolean(bk.insurancePendingCashCollection && !bk.insuranceReceivedCash && !bk.cashInsuranceConfirmedByGuard);
+    const isInsurancePaid = !insPendingCash && Boolean(bk.insuranceReceivedCash || bk.insurancePaymentMethod || stages.isInsurancePaid);
+    const remPendingCash = Boolean(bk.remainingPendingCashCollection && bk.remainingAmount > 0);
+    const arrived = Boolean(bk.guestArrived || bk.arrivalConfirmedAt);
+    const hasBreakfast = !(bk.withoutBreakfast || (!bk.breakfastOption && !bk.breakfastPrice));
+    const hasCoord = Boolean(bk.coordinatorName || bk.coordinatorService);
+    const bkProp = properties.find((p) => p.id === bk.propertyId);
+    const unitOffersServices = Boolean(
+      bkProp?.hasBreakfast ||
+        bkProp?.hasCoordinatorServices ||
+        (bkProp?.sections || []).some((s) => s.hasBreakfast || s.hasCoordinatorServices)
+    );
+    const showServices = isHamran || hasBreakfast || hasCoord || unitOffersServices;
+    const payCount = receiptsOf(bk, ['deposit', 'remaining']).length;
+    const insCount = receiptsOf(bk, ['insurance']).length;
+
+    return (
+      <div key={key} className="kt-bk">
+        <BkTop bk={bk} todayStr={todayStr} hideServices={showServices} />
+        {showServices && (
+          <ServicesStrip
+            hasBreakfast={hasBreakfast}
+            breakfastText={`${bk.breakfastOption || 'فطور شامي فاخر'}${bk.breakfastPrice ? ` · ${fmtN(bk.breakfastPrice)} ر.س` : ''}`}
+            hasCoordinator={hasCoord}
+            coordinatorText={`${bk.coordinatorName || 'المنسقة'}${bk.coordinatorService ? ` · ${bk.coordinatorService}` : ''}`}
+          />
+        )}
+        <StageTrack bk={bk} todayStr={todayStr} stages={stages} />
       </div>
     );
   };
 
-  /** بطاقة مختصرة لباقي الحجوزات: مسار التتبع فقط + عرض التفاصيل */
-  const renderCompactCard = (bk: Booking, key: string) => (
-    <div key={key} className="kt-bk">
-      <BkTop bk={bk} todayStr={todayStr} />
-      <StageTrack bk={bk} todayStr={todayStr} stages={getBookingStages(bk)} />
-      <Act
-        tone="ink"
-        icon={Eye}
-        label="عرض تفاصيل الحجز"
-        onClick={() => {
-          setDetailsTitle('تفاصيل الحجز الكاملة');
-          setSelectedBookingForDetails(bk);
-        }}
-      />
-    </div>
-  );
-
-  // ── حجوزات المسوق: مؤكدة / بانتظار العربون ──
-  const myConfirmedBookings = useMemo(() => {
-    if (!isRestrictedMarketer) return [] as Booking[];
-    return bookings
-      .filter((b) => b.status !== 'cancelled' && !b.checkedOut && b.checkOutDate >= todayStr && isMineAsMarketer(b))
-      .sort((a, b) => a.checkInDate.localeCompare(b.checkInDate));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookings, isRestrictedMarketer, todayStr, currentMarketerId, currentMarketer]);
-
-  const myWaitingHolds = useMemo(() => {
-    if (!isRestrictedMarketer) return [];
-    const groups = new Map<
-      string,
-      { propertyId: string; sectionId?: string; phone: string; name: string; amount: number; expiresAt: number; dates: Set<string> }
-    >();
-    Object.entries(dateOverrides).forEach(([key, ov]) => {
-      if (ov.status !== 'waiting_deposit' || !ov.waitingDepositExpiresAt || ov.waitingDepositExpiresAt <= nowTimestamp) return;
-      const mineHold =
-        ov.waitingMarketerId === currentMarketerId ||
-        (!ov.waitingMarketerId && !!currentMarketer && ov.waitingMarketerName === currentMarketer.name);
-      if (!mineHold) return;
-      const date = key.slice(-10);
-      const rest = key.slice(0, -11);
-      const prop = properties.find((p) => rest === p.id || rest.startsWith(`${p.id}_`));
-      if (!prop) return;
-      const sectionId = rest.length > prop.id.length ? rest.slice(prop.id.length + 1) : undefined;
-      const gk = `${prop.id}|${ov.waitingCustomerPhone || ''}|${ov.waitingDepositExpiresAt}`;
-      const g = groups.get(gk) || {
-        propertyId: prop.id,
-        sectionId,
-        phone: ov.waitingCustomerPhone || '',
-        name: ov.waitingCustomerName || 'عميل',
-        amount: ov.waitingDepositAmount || 0,
-        expiresAt: ov.waitingDepositExpiresAt,
-        dates: new Set<string>(),
-      };
-      if (sectionId && !g.sectionId) g.sectionId = sectionId;
-      g.dates.add(date);
-      groups.set(gk, g);
-    });
-    return [...groups.values()]
-      .map((g) => ({ ...g, dates: [...g.dates].sort() }))
-      .sort((a, b) => a.dates[0].localeCompare(b.dates[0]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dateOverrides, nowTimestamp, properties, isRestrictedMarketer, currentMarketerId, currentMarketer]);
-
-  return (
-    <div className="pb-24 sm:pb-28 w-full max-w-[1920px] mx-auto px-2.5 sm:px-6 lg:px-8 pt-3 sm:pt-4 space-y-3.5 sm:space-y-5">
-      {/* إشعار عائم موحّد */}
-      {toastMessage && (
-        <div className="kt-toast" role="status" aria-live="polite">
-          <div className="is-ok">
-            <CheckCircle2 className="w-5 h-5 shrink-0" />
-            <span>{toastMessage}</span>
-          </div>
-        </div>
-      )}
-
-      <FollowUpBoard
-        role={isAdmin ? 'admin' : isGuard ? 'guard' : 'marketer'}
-        todayStr={todayStr}
-        arrivals={visibleArrivals.filter((b) => b.status !== 'cancelled')}
-        departures={visibleDepartures.filter((b) => b.status !== 'cancelled')}
-        inStay={boardInStay}
-        getStages={getBookingStages}
-        onGuardAction={(kind, bk) => setGuardConfirm({ kind, booking: bk })}
-        onGuardConfirm={(kind, bk) => performGuardAction(kind, bk)}
-        sendAlert={sendQuickAlert}
-        notify={showToast}
-      />
-
-      {/* أزرار الإجراءات العلوية — بأحجام متساوية */}
-      <Acts
-        cols={
-          ([(!isGuard || canViewBookings || hasAllBookingsAccess), !isGuard, true].filter(Boolean).length || 1) as 1 | 2 | 3
-        }
-      >
-        {(!isGuard || canViewBookings || hasAllBookingsAccess) && (
-          <Act
-            stack
-            tone="ink"
-            icon={Plus}
-            label="حجز جديد"
-            title="حجز جديد أو إغلاق تواريخ بدون حجز"
-            onClick={() => setBookingModalOpen(true)}
-          />
-        )}
-        {!isGuard && (
-          <Act
-            stack
-            tone="soft"
-            icon={Receipt}
-            label={`الإيصالات ${roleFilteredBookings.filter((b) => b.status !== 'cancelled' && getBookingReceiptsList(b).length > 0).length}`}
-            onClick={() => setReceiptsHubOpen(true)}
-          />
-        )}
-        <Act stack tone="line" icon={RotateCcw} label="تحديث" onClick={() => showToast('تم تحديث البيانات الحية بنجاح')} />
-      </Acts>
-
-      {/* بطاقات الإحصاء — 4 بلاطات متساوية تعمل كمرشّحات */}
-      <Stats cols={2} compact>
-        <KpiTile
-          label="دخول اليوم"
-          value={visibleArrivals.length}
-          hint="حركة اليوم"
-          icon={LogIn}
-          tone="saph"
-          on={activeFilter === 'arrivals'}
-          onClick={() => setActiveFilter('arrivals')}
-        />
-        <KpiTile
-          label="خروج اليوم"
-          value={visibleDepartures.length}
-          hint="حركة اليوم"
-          icon={LogOut}
-          tone="garn"
-          on={activeFilter === 'departures'}
-          onClick={() => setActiveFilter('departures')}
-        />
-        <KpiTile
-          label="كل الحجوزات"
-          value={roleFilteredBookings.filter((b) => b.status !== 'cancelled').length}
-          hint="نشطة الآن"
-          icon={Clock}
-          tone="sand"
-          on={activeFilter === 'all'}
-          onClick={() => setActiveFilter('all')}
-        />
-        <KpiTile
-          label="تتبع الحجز"
-          value={trackingBookings.length}
-          hint="نزيل اليوم"
-          icon={Settings}
-          tone="jade"
-          on={activeFilter === 'tracking'}
-          onClick={() => setActiveFilter('tracking')}
-        />
-      </Stats>
-
-      {/* البحث */}
-      <SearchBox value={searchTerm} onChange={setSearchTerm} placeholder="ابحث بالاسم أو الجوال أو رقم الحجز" />
-
-      {/* ═══ حركات دخول اليوم ═══ */}
-      {(activeFilter === 'arrivals' || activeFilter === 'all') && (
-        <section className="lux-card p-4 space-y-3.5">
-          <Head
-            title="دخول اليوم"
-            icon={LogIn}
-            tone="saph"
-            count={searchFilteredArrivals.length}
-            action={<Tag tone="saph">مباشر</Tag>}
-          />
-
-          {searchFilteredArrivals.length === 0 ? (
-            <EmptyBox icon={Calendar} text="لا توجد حركات دخول لليوم" />
-          ) : (
-            <div className="space-y-3">
-              {searchFilteredArrivals.map((bk, idx) => renderArrivalCard(bk, bk.id ? `arr-${bk.id}` : `arr-${idx}`))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* ═══ حركات خروج ومغادرة اليوم ═══ */}
-      {(activeFilter === 'departures' || activeFilter === 'all') && (
-        <section className="lux-card p-4 space-y-3.5">
-          <Head
-            title="خروج اليوم"
-            icon={LogOut}
-            tone="garn"
-            count={searchFilteredDepartures.length}
-            action={<Tag tone="garn">مغادرة</Tag>}
-          />
-
-          {searchFilteredDepartures.length === 0 ? (
-            <EmptyBox icon={Calendar} text="لا توجد حركات خروج لليوم" />
-          ) : (
-            <div className="space-y-3">
-              {searchFilteredDepartures.map((bk, idx) => {
+  /** صف إجراءات الخروج + «التواصل والتسوية» — يُعرض أسفل المسار في تبويب «خروج اليوم» */
+  const renderDepartureActions = (bk: Booking) => {
                 const feeBreakdown = getBookingAdminFeeBreakdown(bk, properties, specialAdminFeeBoxes);
                 const adminFee = feeBreakdown.totalAdminFee;
                 const bookingType = resolveBookingCommissionType(bk);
@@ -1498,7 +1555,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                 );
                 const isApproved7 = bookingType === 'full' || effectivePercent === 7 || Boolean(bk.adminApprovedFullBooking);
                 const netRevenue = bk.propertyNetPayout ?? Math.max(0, (bk.totalPrice || 0) - effectiveComm - adminFee);
-                const depKey = bk.id ? `dep-${bk.id}` : `dep-${idx}`;
+    const depKey = bk.id ? `dep-${bk.id}` : `dep-${bk.bookingNumber}`;
                 const isExpanded = Boolean(expandedBookingIds[depKey]);
                 const exitDone = Boolean(bk.cleanlinessApproved || bk.checkedOut);
                 const exitTime = bk.checkedOutAt || bk.cleanlinessApprovedAt || '';
@@ -1592,40 +1649,9 @@ ${prop?.iban || 'SA0380000201608010998877'}
                   },
                 ];
 
-                return (
-                  <div key={depKey} className="kt-bk">
-                    <BkTop bk={bk} todayStr={todayStr} />
-
-                    {(hasBreakfast || hasCoord) && (
-                      <ServicesStrip
-                        hasBreakfast={hasBreakfast}
-                        breakfastText={bk.breakfastOption}
-                        hasCoordinator={hasCoord}
-                        coordinatorText={bk.coordinatorName}
-                      />
-                    )}
-
-                    {isGuard && (
-                      <Infos cols={1}>
-                        <Info
-                          hi={Boolean(bk.checkoutReminderSent)}
-                          label="تذكير الخروج"
-                          value={bk.checkoutReminderSent ? 'تم الإرسال ✓' : 'لم يُرسل'}
-                        />
-                      </Infos>
-                    )}
-                    {!isGuard && !hasAdminDashboardActions && (
-                      <Infos cols={1}>
-                        <Info
-                          hi={exitDone}
-                          label="حالة الخروج"
-                          value={exitDone ? `تم الخروج ✓ ${exitTime}`.trim() : 'بانتظار الحارس'}
-                        />
-                      </Infos>
-                    )}
-
-                    <StageTrack bk={bk} todayStr={todayStr} stages={depStages} />
-                    <ActSteps items={depSteps} />
+    return (
+      <>
+                    <ActSteps items={depSteps} accent="ruby" />
 
                     <Acc
                       icon={<MessageCircle size={20} strokeWidth={1.8} />}
@@ -1633,6 +1659,10 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       open={isExpanded}
                       onToggle={() => toggleBookingExpanded(depKey)}
                     >
+                      <Infos cols={2}>
+                        <Info ltr label="تاريخ الدخول" value={bk.checkInDate} />
+                        <Info ltr label="تاريخ الخروج" value={bk.checkOutDate} />
+                      </Infos>
                       {bk.insuranceDeductionAmount && bk.insuranceDeductionAmount > 0 ? (
                         <div className="kt-warn p-3.5 space-y-2.5">
                           <div className="kt-bk-h">
@@ -1659,9 +1689,9 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       <ContactList
                         customerName={bk.customerName}
                         customerTel={`tel:${bk.customerPhone}`}
-                        customerWa={getWhatsAppCustomerUrl(bk.customerPhone, bk.customerName, bk.propertyName)}
+                        customerWa={getWhatsAppCustomerUrl(bk.customerPhone, bk.customerName, bk.propertyName, bk.propertyId)}
                         guardName={guard?.name || 'الحارس'}
-                        guardTel={`tel:${guard?.phone || '0598881234'}`}
+                        guardTel={guard?.phone ? `tel:${guard.phone}` : ''}
                         guardWa={getWhatsAppGuardUrl(bk)}
                         adminTel="tel:0500000001"
                         adminWa={getWhatsAppAdminUrl(bk)}
@@ -1703,36 +1733,419 @@ ${prop?.iban || 'SA0380000201608010998877'}
                         />
                       )}
                     </Acc>
+      </>
+    );
+  };
+
+  /** بطاقة مختصرة لباقي الحجوزات: مسار التتبع فقط + عرض التفاصيل */
+  const renderCompactCard = (bk: Booking, key: string) => (
+    <div key={key} className="kt-bk">
+      <BkTop bk={bk} todayStr={todayStr} />
+      <StageTrack bk={bk} todayStr={todayStr} stages={getBookingStages(bk)} />
+      <Act
+        tone="ink"
+        icon={Eye}
+        label="عرض تفاصيل الحجز"
+        onClick={() => {
+          setDetailsTitle('تفاصيل الحجز الكاملة');
+          setSelectedBookingForDetails(bk);
+        }}
+      />
+    </div>
+  );
+
+  // ── حجوزات المسوق: مؤكدة / بانتظار العربون ──
+  const myConfirmedBookings = useMemo(() => {
+    if (!isRestrictedMarketer) return [] as Booking[];
+    return bookings
+      .filter(
+        (b) =>
+          b.status !== 'cancelled' &&
+          b.status !== 'waiting_deposit' &&
+          !b.checkedOut &&
+          b.checkOutDate >= todayStr &&
+          isMineAsMarketer(b)
+      )
+      .sort((a, b) => a.checkInDate.localeCompare(b.checkInDate));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookings, isRestrictedMarketer, todayStr, myMarketerIds, myMarketerName]);
+
+  const myWaitingHolds = useMemo(() => {
+    if (!isRestrictedMarketer) return [];
+    const groups = new Map<
+      string,
+      {
+        propertyId: string;
+        sectionId?: string;
+        hasWholeKey?: boolean;
+        phone: string;
+        name: string;
+        amount: number;
+        expiresAt: number;
+        commissionRatePercent?: number;
+        bookingType?: Booking['bookingType'];
+        dates: Set<string>;
+        booking?: Booking;
+      }
+    >();
+    Object.entries(dateOverrides).forEach(([key, ov]) => {
+      if (ov.status !== 'waiting_deposit' || !ov.waitingDepositExpiresAt || ov.waitingDepositExpiresAt <= nowTimestamp) return;
+      const mineHold =
+        (!!ov.waitingMarketerId && myMarketerIds.has(ov.waitingMarketerId.trim())) ||
+        (!!myMarketerName && ov.waitingMarketerName?.trim() === myMarketerName);
+      if (!mineHold) return;
+      const date = key.slice(-10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+      const rest = key.slice(0, -11);
+      const prop =
+        properties.find((p) => rest === p.id) ||
+        properties.find((p) => rest.startsWith(`${p.id}_`));
+      if (!prop) return;
+      const sectionId = rest.length > prop.id.length ? rest.slice(prop.id.length + 1) : undefined;
+      const gk = `${prop.id}|${ov.waitingCustomerPhone || ''}|${ov.waitingDepositExpiresAt}`;
+      const g = groups.get(gk) || {
+        propertyId: prop.id,
+        sectionId,
+        hasWholeKey: !sectionId,
+        phone: ov.waitingCustomerPhone || '',
+        name: ov.waitingCustomerName || 'عميل',
+        amount: ov.waitingDepositAmount || 0,
+        expiresAt: ov.waitingDepositExpiresAt,
+        commissionRatePercent: ov.waitingCommissionRate,
+        bookingType: ov.waitingBookingType,
+        dates: new Set<string>(),
+      };
+      if (!sectionId) g.hasWholeKey = true;
+      if (sectionId && !g.sectionId) g.sectionId = sectionId;
+      if (ov.waitingCommissionRate && !g.commissionRatePercent) g.commissionRatePercent = ov.waitingCommissionRate;
+      if (ov.waitingBookingType && !g.bookingType) g.bookingType = ov.waitingBookingType;
+      g.dates.add(date);
+      groups.set(gk, g);
+    });
+
+    // تضمين أي سجل حجز بحالة waiting_deposit يخص المسوق
+    bookings.forEach((b) => {
+      if (b.status !== 'waiting_deposit' || b.checkOutDate < todayStr || !isMineAsMarketer(b)) return;
+      const gk = `bk|${b.id}`;
+      const nightsDates: string[] = [];
+      const cur = new Date(`${b.checkInDate}T00:00:00Z`);
+      const end = new Date(`${b.checkOutDate}T00:00:00Z`);
+      while (cur < end && nightsDates.length < 31) {
+        nightsDates.push(cur.toISOString().split('T')[0]);
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+      if (nightsDates.length === 0 && b.checkInDate) nightsDates.push(b.checkInDate);
+      groups.set(gk, {
+        propertyId: b.propertyId,
+        sectionId: b.sectionId,
+        phone: b.customerPhone,
+        name: b.customerName,
+        amount: b.depositPaid || 0,
+        expiresAt: nowTimestamp + 900 * 1000,
+        commissionRatePercent: b.commissionRatePercent,
+        bookingType: b.bookingType,
+        dates: new Set(nightsDates),
+        booking: b,
+      });
+    });
+
+    return [...groups.values()]
+      .filter((g) => g.dates.size > 0)
+      .map((g) => ({
+        ...g,
+        sectionId: g.hasWholeKey ? 'all' : g.sectionId,
+        dates: [...g.dates].sort(),
+      }))
+      .sort((a, b) => a.dates[0].localeCompare(b.dates[0]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dateOverrides, bookings, nowTimestamp, todayStr, properties, isRestrictedMarketer, myMarketerIds, myMarketerName]);
+
+  const prevWaitingCountRef = useRef(myWaitingHolds.length);
+  const prevConfirmedCountRef = useRef(myConfirmedBookings.length);
+  useEffect(() => {
+    if (myWaitingHolds.length > prevWaitingCountRef.current) {
+      setMyBookingsView('waiting');
+    } else if (myConfirmedBookings.length > prevConfirmedCountRef.current) {
+      setMyBookingsView('confirmed');
+    }
+    prevWaitingCountRef.current = myWaitingHolds.length;
+    prevConfirmedCountRef.current = myConfirmedBookings.length;
+  }, [myWaitingHolds.length, myConfirmedBookings.length]);
+
+  const effectiveMyBookingsView: 'confirmed' | 'waiting' =
+    myBookingsView === 'waiting' && myWaitingHolds.length === 0 && myConfirmedBookings.length > 0
+      ? 'confirmed'
+      : myBookingsView === 'confirmed' && myConfirmedBookings.length === 0 && myWaitingHolds.length > 0
+      ? 'waiting'
+      : myBookingsView;
+
+  return (
+    <div className="pb-24 sm:pb-28 w-full max-w-[1920px] mx-auto px-2.5 sm:px-6 lg:px-8 pt-3 sm:pt-4 space-y-3.5 sm:space-y-5">
+      {/* إشعار عائم موحّد */}
+      {toastMessage && (
+        <div className="kt-toast" role="status" aria-live="polite">
+          <div className="is-ok">
+            <CheckCircle2 className="w-5 h-5 shrink-0" />
+            <span>{toastMessage}</span>
+          </div>
+        </div>
+      )}
+
+      <FollowUpBoard
+        role={isAdmin ? 'admin' : isGuard ? 'guard' : 'marketer'}
+        todayStr={todayStr}
+        arrivals={visibleArrivals.filter((b) => b.status !== 'cancelled')}
+        departures={visibleDepartures.filter((b) => b.status !== 'cancelled')}
+        inStay={boardInStay}
+        getStages={getBookingStages}
+        onGuardAction={(kind, bk) => setGuardConfirm({ kind, booking: bk })}
+        onGuardConfirm={(kind, bk) => performGuardAction(kind, bk)}
+        sendAlert={sendQuickAlert}
+        notify={showToast}
+        renderArrivalActions={(bk) => (
+          <>
+            {renderArrivalSteps(bk)}
+            {renderArrivalContact(bk)}
+          </>
+        )}
+        renderDepartureActions={renderDepartureActions}
+        matches={matchesSearch}
+        tabRequest={boardTabRequest}
+        onBreakfastInfo={setBreakfastInfoBooking}
+        onCoordinatorInfo={setCoordinatorInfoBooking}
+        searchSlot={<SearchBox value={searchTerm} onChange={setSearchTerm} placeholder="ابحث بالاسم أو الجوال أو رقم الحجز" />}
+      />
+
+      {/* أزرار الإجراءات العلوية — حجوزاتي القادمة، انتظار العربون، قوالب اللوحة (للإدارة فقط)، تحديث */}
+      <Acts cols={isAdmin ? 4 : 3}>
+        <Act
+          stack
+          tone="jade"
+          icon={CalendarDays}
+          label={`حجوزاتي القادمة (${upcomingBookingsDashboard.length})`}
+          title="عرض الحجوزات المؤكدة القادمة"
+          onClick={() => setUpcomingDashModalOpen(true)}
+        />
+        <Act
+          stack
+          tone="sand"
+          icon={Clock}
+          label={`انتظار العربون (${totalWaitingDashboard})`}
+          title="طلبات العربون المعلّقة وتحت انتظار الدفع"
+          onClick={() => setWaitingDashModalOpen(true)}
+        />
+        {isAdmin && (
+          <Act
+            stack
+            tone="gold"
+            icon={FileText}
+            label="قوالب اللوحة"
+            title="إدارة قوالب رسائل لوحة التحكم (إكمال المتبقي وتذكير الخروج) - للإدارة فقط"
+            onClick={() => {
+              setDashTemplatesModalOpen(true);
+              setDashTemplateTab('payment');
+              setTempDashPaymentTpl(messageTemplates.paymentCompletion || INITIAL_TEMPLATES.paymentCompletion);
+              setTempDashCheckoutTpl(messageTemplates.checkoutReminder || INITIAL_TEMPLATES.checkoutReminder);
+            }}
+          />
+        )}
+        <Act
+          stack
+          tone="line"
+          icon={RotateCcw}
+          label="تحديث"
+          onClick={async () => {
+            await refreshFromServer();
+            showToast('تم تحديث البيانات الحية بنجاح');
+          }}
+        />
+      </Acts>
+
+      {/* بطاقات الإحصاء — 4 بلاطات متساوية تعمل كمرشّحات */}
+      <Stats cols={2} compact>
+        <KpiTile
+          label="دخول اليوم"
+          value={visibleArrivals.length}
+          hint="حركة اليوم"
+          icon={LogIn}
+          tone="saph"
+          on={false}
+          onClick={() => openBoardTab('in')}
+        />
+        <KpiTile
+          label="خروج اليوم"
+          value={visibleDepartures.length}
+          hint="حركة اليوم"
+          icon={LogOut}
+          tone="garn"
+          on={false}
+          onClick={() => openBoardTab('out')}
+        />
+        <KpiTile
+          label="كل الحجوزات"
+          value={roleFilteredBookings.filter((b) => b.status !== 'cancelled').length}
+          hint="نشطة الآن"
+          icon={Clock}
+          tone="sand"
+          on={activeFilter === 'all'}
+          onClick={() => setActiveFilter('all')}
+        />
+        <KpiTile
+          label="تتبع الحجز"
+          value={trackingBookings.length}
+          hint="نزيل اليوم"
+          icon={Settings}
+          tone="jade"
+          on={activeFilter === 'tracking'}
+          onClick={() => setActiveFilter('tracking')}
+        />
+      </Stats>
+
+      {/* ═══ حجوزاتي: تتفعّل وتظهر فوراً للمسوق عند طلب العربون أو تأكيد الحجز ═══ */}
+      {isRestrictedMarketer && (
+        <section className="lux-card p-4 space-y-3">
+          <Head
+            title="حجوزاتي"
+            icon={Calendar}
+            tone="jade"
+            count={myConfirmedBookings.length + myWaitingHolds.length}
+            action={
+              myConfirmedBookings.length + myWaitingHolds.length > 0 ? (
+                <Act
+                  small
+                  tone="soft"
+                  icon={Eye}
+                  label="عرض الكل"
+                  onClick={() => {
+                    setMyBookingsView(effectiveMyBookingsView);
+                    setMyBookingsOpen(true);
+                  }}
+                />
+              ) : undefined
+            }
+          />
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMyBookingsView('waiting')}
+              className={`min-h-[44px] rounded-2xl border p-3 text-right active:scale-[0.98] transition ${
+                effectiveMyBookingsView === 'waiting' && myWaitingHolds.length > 0
+                  ? 'border-amber-500 bg-amber-100/80 ring-2 ring-amber-400/40'
+                  : 'border-amber-300/60 bg-amber-50'
+              }`}
+            >
+              <div className="text-xs font-bold text-amber-900 truncate">طلبات العربون المعلّقة</div>
+              <div className="text-2xl font-black text-amber-950 mt-1">{myWaitingHolds.length}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMyBookingsView('confirmed')}
+              className={`min-h-[44px] rounded-2xl border p-3 text-right active:scale-[0.98] transition ${
+                effectiveMyBookingsView === 'confirmed' && myConfirmedBookings.length > 0
+                  ? 'border-emerald-500 bg-emerald-100/80 ring-2 ring-emerald-400/40'
+                  : 'border-emerald-300/60 bg-emerald-50'
+              }`}
+            >
+              <div className="text-xs font-bold text-emerald-900 truncate">الحجوزات المؤكدة القادمة</div>
+              <div className="text-2xl font-black text-emerald-950 mt-1">{myConfirmedBookings.length}</div>
+            </button>
+          </div>
+
+          {effectiveMyBookingsView === 'waiting' && myWaitingHolds.length > 0 && (
+            <div className="kt-grid2 pt-1">
+              {myWaitingHolds.map((h, idx) => {
+                const prop = properties.find((p) => p.id === h.propertyId);
+                const sec = prop?.sections?.find((x) => x.id === h.sectionId);
+                const left = Math.max(0, Math.floor((h.expiresAt - nowTimestamp) / 1000));
+                const mm = String(Math.floor(left / 60)).padStart(2, '0');
+                const ss = String(left % 60).padStart(2, '0');
+                const lastNight = new Date(`${h.dates[h.dates.length - 1]}T00:00:00Z`);
+                lastNight.setUTCDate(lastNight.getUTCDate() + 1);
+                return (
+                  <div key={`inline-mw-${idx}`} className="kt-bk">
+                    <div className="kt-bk-h">
+                      <span className="kt-row-t">
+                        <span className="kt-row-n">{h.name}</span>
+                        <span className="kt-row-s">
+                          <bdi dir="ltr">{h.phone}</bdi>
+                        </span>
+                      </span>
+                      <Tag tone="sand">
+                        {h.booking ? 'بانتظار العربون' : <bdi dir="ltr">{mm}:{ss}</bdi>}
+                      </Tag>
+                    </div>
+                    <Infos cols={2}>
+                      <Info label="العقار" value={sec ? `${prop?.name} (${sec.name})` : prop?.name || '—'} />
+                      <Info ltr label="العربون المطلوب" value={`${fmtN(h.amount)} ر.س`} />
+                      <Info ltr label="الدخول" value={h.dates[0]} />
+                      <Info ltr label="الخروج" value={lastNight.toISOString().split('T')[0]} />
+                    </Infos>
+                    <Act
+                      small
+                      tone="ink"
+                      label="فتح لتأكيد الحجز"
+                      onClick={() => {
+                        openDepositHoldInCalendar({
+                          propertyId: h.propertyId,
+                          sectionId: h.sectionId,
+                          dates: h.dates,
+                          customerName: h.name,
+                          customerPhone: h.phone,
+                          depositAmount: h.amount,
+                          commissionRatePercent: h.commissionRatePercent,
+                          bookingType: h.bookingType,
+                        });
+                      }}
+                    />
                   </div>
                 );
               })}
             </div>
           )}
-        </section>
-      )}
 
-      {/* ═══ حجوزاتي: بطاقة تفتح نافذة (للمسوق) ═══ */}
-      {isRestrictedMarketer && (
-        <section className="lux-card p-4 space-y-3">
-          <Head title="حجوزاتي" icon={Calendar} tone="jade" count={myConfirmedBookings.length + myWaitingHolds.length} />
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => { setMyBookingsView('waiting'); setMyBookingsOpen(true); }}
-              className="rounded-2xl border border-amber-300/60 bg-amber-50 p-3 text-right active:scale-[0.98] transition"
-            >
-              <div className="text-[11px] font-bold text-amber-800">طلبات العربون المعلّقة</div>
-              <div className="text-2xl font-black text-amber-900 mt-1">{myWaitingHolds.length}</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => { setMyBookingsView('confirmed'); setMyBookingsOpen(true); }}
-              className="rounded-2xl border border-emerald-300/60 bg-emerald-50 p-3 text-right active:scale-[0.98] transition"
-            >
-              <div className="text-[11px] font-bold text-emerald-800">الحجوزات المؤكدة القادمة</div>
-              <div className="text-2xl font-black text-emerald-900 mt-1">{myConfirmedBookings.length}</div>
-            </button>
-          </div>
+          {effectiveMyBookingsView === 'confirmed' && myConfirmedBookings.length > 0 && (
+            <div className="kt-grid2 pt-1">
+              {myConfirmedBookings.map((bk, idx) => (
+                <div key={`inline-mc-${bk.id || idx}`} className="kt-bk">
+                  <div className="kt-bk-h">
+                    <span className="kt-row-t">
+                      <span className="kt-row-n">{bk.customerName}</span>
+                      <span className="kt-row-s">
+                        <bdi dir="ltr">{bk.customerPhone}</bdi>
+                      </span>
+                    </span>
+                    <Tag tone="jade">مؤكد</Tag>
+                  </div>
+                  <Infos cols={2}>
+                    <Info label="العقار" value={bk.sectionName ? `${bk.propertyName} (${bk.sectionName})` : bk.propertyName} />
+                    <Info ltr label="الإجمالي / العربون" value={`${fmtN(bk.totalPrice)} / ${fmtN(bk.depositPaid)}`} />
+                    <Info ltr label="الدخول" value={bk.checkInDate} />
+                    <Info ltr label="الخروج" value={bk.checkOutDate} />
+                  </Infos>
+                  <BkServiceTags bk={bk} />
+                  <Acts cols={2}>
+                    <Act
+                      small
+                      tone="ink"
+                      icon={FileText}
+                      label="العقد"
+                      onClick={() => setPrintableContractBooking(bk)}
+                    />
+                    <Act
+                      small
+                      tone="soft"
+                      icon={Eye}
+                      label="التفاصيل"
+                      onClick={() => {
+                        setDetailsTitle('تفاصيل الحجز الكاملة');
+                        setSelectedBookingForDetails(bk);
+                      }}
+                    />
+                  </Acts>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -1790,6 +2203,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       <Info ltr label="الدخول" value={bk.checkInDate} />
                       <Info ltr label="الخروج" value={bk.checkOutDate} />
                     </Infos>
+                    <BkServiceTags bk={bk} />
                   </div>
                 ))}
               </div>
@@ -1830,9 +2244,17 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       tone="soft"
                       label="فتح في التقويم لتأكيد الحجز"
                       onClick={() => {
-                        setSelectedPropertyId(h.propertyId);
                         setMyBookingsOpen(false);
-                        setActiveTab('calendar');
+                        openDepositHoldInCalendar({
+                          propertyId: h.propertyId,
+                          sectionId: h.sectionId,
+                          dates: h.dates,
+                          customerName: h.name,
+                          customerPhone: h.phone,
+                          depositAmount: h.amount,
+                          commissionRatePercent: h.commissionRatePercent,
+                          bookingType: h.bookingType,
+                        });
                       }}
                     />
                   </div>
@@ -1866,7 +2288,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                       </span>
                     </span>
                     <LinkBtn
-                      href={getWhatsAppDirectUrl(bk.customerPhone, bk.customerName, bk.propertyName, 'arrival')}
+                      href={getWhatsAppDirectUrl(bk.customerPhone, bk.customerName, bk.propertyName, 'arrival', bk.propertyId)}
                       label="واتساب العميل"
                       icon={MessageCircle}
                       jade
@@ -2040,6 +2462,41 @@ ${prop?.iban || 'SA0380000201608010998877'}
         </Sheet>
       )}
 
+      {/* تأكيد إلغاء/حذف الحجز (للإدارة) */}
+      {bookingAdminAction && isAdmin && (
+        <Sheet
+          title={bookingAdminAction.mode === 'delete' ? 'حذف الحجز نهائياً' : 'إلغاء الحجز'}
+          icon={bookingAdminAction.mode === 'delete' ? Trash2 : AlertTriangle}
+          tone="garn"
+          onClose={() => setBookingAdminAction(null)}
+          footer={
+            <Acts cols={2}>
+              <Act
+                tone="ink"
+                className="kt-danger"
+                icon={bookingAdminAction.mode === 'delete' ? Trash2 : AlertTriangle}
+                label={bookingAdminAction.mode === 'delete' ? 'نعم، احذف نهائياً' : 'نعم، ألغِ الحجز'}
+                onClick={() => {
+                  const { mode, booking } = bookingAdminAction;
+                  if (mode === 'delete') deleteBooking(booking.id);
+                  else cancelBooking(booking.id);
+                  setToastMessage(mode === 'delete' ? 'تم حذف الحجز' : 'تم إلغاء الحجز');
+                  setBookingAdminAction(null);
+                }}
+              />
+              <Act tone="line" icon={X} label="تراجع" onClick={() => setBookingAdminAction(null)} />
+            </Acts>
+          }
+        >
+          <BkHead bk={bookingAdminAction.booking} />
+          <p style={{ margin: '10px 0 0', fontSize: 13, lineHeight: 1.7 }}>
+            {bookingAdminAction.mode === 'delete'
+              ? 'سيُحذف الحجز نهائياً من التطبيق ولا يمكن التراجع عن ذلك، وتُحرَّر تواريخه في التقويم. للاحتفاظ بسجله استخدم «إلغاء الحجز» بدلاً من الحذف.'
+              : 'سيتحول الحجز إلى «ملغي» ويبقى في السجل، وتُحرَّر تواريخه في التقويم.'}
+          </p>
+        </Sheet>
+      )}
+
       {/* تفاصيل الحجز */}
       {selectedBookingForDetails &&
         (() => {
@@ -2054,17 +2511,47 @@ ${prop?.iban || 'SA0380000201608010998877'}
               tone="amy"
               onClose={() => setSelectedBookingForDetails(null)}
               footer={
-                <Acts cols={3}>
-                  <Act
-                    stack
-                    tone="ink"
-                    icon={FileText}
-                    label="العقد PDF"
-                    onClick={() => {
-                      setSelectedBookingForDetails(null);
-                      setPrintableContractBooking(b);
-                    }}
-                  />
+                <div style={{ display: 'grid', gap: 8 }}>
+                {isAdmin && (
+                  <Acts cols={2}>
+                    <Act
+                      stack
+                      tone="ink"
+                      className="kt-danger"
+                      icon={AlertTriangle}
+                      label="إلغاء الحجز"
+                      disabled={b.status === 'cancelled'}
+                      onClick={() => {
+                        setSelectedBookingForDetails(null);
+                        setBookingAdminAction({ mode: 'cancel', booking: b });
+                      }}
+                    />
+                    <Act
+                      stack
+                      tone="ink"
+                      className="kt-danger"
+                      icon={Trash2}
+                      label="حذف الحجز"
+                      onClick={() => {
+                        setSelectedBookingForDetails(null);
+                        setBookingAdminAction({ mode: 'delete', booking: b });
+                      }}
+                    />
+                  </Acts>
+                )}
+                <Acts cols={isGuard ? 2 : 3}>
+                  {!isGuard && (
+                    <Act
+                      stack
+                      tone="ink"
+                      icon={FileText}
+                      label="العقد PDF"
+                      onClick={() => {
+                        setSelectedBookingForDetails(null);
+                        setPrintableContractBooking(b);
+                      }}
+                    />
+                  )}
                   <Act
                     stack
                     tone={owes ? 'jade' : 'jadeS'}
@@ -2072,12 +2559,13 @@ ${prop?.iban || 'SA0380000201608010998877'}
                     label={owes ? 'تذكير الدفع' : 'مدفوع ✓'}
                     disabled={!owes}
                     onClick={() => {
-                      handlePaymentReminder(b.id);
+                      openPaymentReminderModal(b);
                       setSelectedBookingForDetails(null);
                     }}
                   />
                   <Act stack tone="line" icon={X} label="إغلاق" onClick={() => setSelectedBookingForDetails(null)} />
                 </Acts>
+                </div>
               }
             >
               <BkHead bk={b} />
@@ -2144,7 +2632,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
           );
         })()}
 
-      {printableContractBooking && (
+      {printableContractBooking && !isGuard && (
         <PrintableContractModal
           booking={printableContractBooking}
           property={properties.find((p) => p.id === printableContractBooking.propertyId)}
@@ -2161,6 +2649,174 @@ ${prop?.iban || 'SA0380000201608010998877'}
         }}
       />
       <BankReceiptsHubModal isOpen={receiptsHubOpen} onClose={() => setReceiptsHubOpen(false)} />
+
+      {upcomingDashModalOpen && (
+        <Sheet
+          title="حجوزاتي القادمة المؤكدة"
+          icon={CalendarDays}
+          tone="jade"
+          onClose={() => setUpcomingDashModalOpen(false)}
+        >
+          {upcomingBookingsDashboard.length === 0 ? (
+            <div className="kt-bk items-center text-center py-6">
+              <CalendarDays className="w-7 h-7 text-emerald-600" aria-hidden="true" />
+              <p className="kt-row-n" style={{ whiteSpace: 'normal' }}>
+                لا توجد حجوزات قادمة مؤكدة حالياً (الحجوزات المنتهية تظهر في الأمور المالية والمحفظة أدناه)
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {upcomingBookingsDashboard.map((b) => (
+                <div key={b.id} className="kt-bk">
+                  <div className="kt-bk-h">
+                    <Tag tone="amy" mono>{b.bookingNumber}</Tag>
+                    <span className="kt-row-n">{b.customerName}</span>
+                    <Tag tone="jade">مؤكد قادم</Tag>
+                  </div>
+                  <Infos cols={2}>
+                    <Info label="العقار" value={b.propertyName} />
+                    <Info ltr label="التاريخ" value={`${b.checkInDate} إلى ${b.checkOutDate}`} />
+                    <Info label="الإجمالي" value={`${Number(b.totalPrice || 0).toLocaleString()} ر.س`} />
+                    <Info label="العربون" value={`${Number(b.depositPaid || 0).toLocaleString()} ر.س`} />
+                  </Infos>
+                  <Acts cols={isGuard ? 1 : 2}>
+                    <Act tone="ink" icon={FileText} label="التفاصيل" onClick={() => { setUpcomingDashModalOpen(false); setSelectedBookingForDetails(b); }} />
+                    {!isGuard && <Act tone="soft" icon={Eye} label="العقد" onClick={() => { setUpcomingDashModalOpen(false); setPrintableContractBooking(b); }} />}
+                  </Acts>
+                </div>
+              ))}
+            </div>
+          )}
+        </Sheet>
+      )}
+
+      {waitingDashModalOpen && (
+        <Sheet
+          title="الحجوزات بانتظار دفع العربون"
+          icon={Clock}
+          tone="sand"
+          onClose={() => setWaitingDashModalOpen(false)}
+        >
+          {totalWaitingDashboard === 0 ? (
+            <div className="kt-bk items-center text-center py-6">
+              <Clock className="w-7 h-7 text-amber-600" aria-hidden="true" />
+              <p className="kt-row-n" style={{ whiteSpace: 'normal' }}>
+                لا توجد طلبات عربون معلّقة حالياً
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {waitingDepositHoldsDashboard.map((h, idx) => {
+                const prop = properties.find((p) => p.id === h.propertyId);
+                const left = Math.max(0, Math.floor((h.expiresAt - nowTimestamp) / 1000));
+                const mm = String(Math.floor(left / 60)).padStart(2, '0');
+                const ss = String(left % 60).padStart(2, '0');
+                const goToHold = () => {
+                  setWaitingDashModalOpen(false);
+                  openDepositHoldInCalendar({
+                    propertyId: h.propertyId,
+                    sectionId: h.sectionId,
+                    dates: h.dates,
+                    customerName: h.name,
+                    customerPhone: h.phone,
+                    depositAmount: h.amount,
+                  });
+                };
+                return (
+                  <div key={`w-hold-${idx}`} className="kt-bk">
+                    <div className="kt-bk-h">
+                      <button
+                        type="button"
+                        onClick={goToHold}
+                        title="الانتقال إلى اليوم والعقار المحدد في التقويم"
+                        className="kt-row-t text-right rounded-xl border border-amber-300/90 bg-amber-50/90 hover:bg-amber-100 active:scale-[0.98] px-3 py-1.5 transition cursor-pointer shadow-xs"
+                      >
+                        <span className="kt-row-n text-amber-950 flex items-center gap-1.5">
+                          <span>{h.name}</span>
+                          <ChevronLeft className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                        </span>
+                        {h.phone && (
+                          <span className="kt-row-s text-amber-900/80"><bdi dir="ltr">{h.phone}</bdi></span>
+                        )}
+                      </button>
+                      <Tag tone="sand">
+                        <bdi dir="ltr">مهلة {mm}:{ss}</bdi>
+                      </Tag>
+                    </div>
+                    <Infos cols={2}>
+                      <Info label="العقار" value={prop?.name || h.propertyId} />
+                      <Info ltr label="العربون المطلوب" value={`${Number(h.amount || 0).toLocaleString()} ر.س`} />
+                      <Info ltr label="التاريخ" value={h.dates.join(', ')} />
+                    </Infos>
+                    <Act
+                      small
+                      tone="ink"
+                      label="فتح في التقويم لتأكيد الحجز"
+                      onClick={goToHold}
+                    />
+                  </div>
+                );
+              })}
+              {waitingDepositBookingsDashboard.map((b) => {
+                const nightsDates: string[] = [];
+                const cur = new Date(`${b.checkInDate}T00:00:00Z`);
+                const end = new Date(`${b.checkOutDate}T00:00:00Z`);
+                while (cur < end && nightsDates.length < 31) {
+                  nightsDates.push(cur.toISOString().split('T')[0]);
+                  cur.setUTCDate(cur.getUTCDate() + 1);
+                }
+                if (nightsDates.length === 0 && b.checkInDate) nightsDates.push(b.checkInDate);
+                const goToBookingHold = () => {
+                  setWaitingDashModalOpen(false);
+                  openDepositHoldInCalendar({
+                    propertyId: b.propertyId,
+                    sectionId: b.sectionId,
+                    dates: nightsDates,
+                    customerName: b.customerName,
+                    customerPhone: b.customerPhone,
+                    depositAmount: Number(b.depositPaid || 0),
+                    commissionRatePercent: b.commissionRatePercent,
+                    bookingType: b.bookingType,
+                  });
+                };
+                return (
+                  <div key={`w-bk-${b.id}`} className="kt-bk">
+                    <div className="kt-bk-h">
+                      <Tag tone="amy" mono>{b.bookingNumber}</Tag>
+                      <button
+                        type="button"
+                        onClick={goToBookingHold}
+                        title="الانتقال إلى اليوم والعقار المحدد في التقويم"
+                        className="kt-row-t text-right rounded-xl border border-amber-300/90 bg-amber-50/90 hover:bg-amber-100 active:scale-[0.98] px-3 py-1.5 transition cursor-pointer shadow-xs"
+                      >
+                        <span className="kt-row-n text-amber-950 flex items-center gap-1.5">
+                          <span>{b.customerName}</span>
+                          <ChevronLeft className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                        </span>
+                        {b.customerPhone && (
+                          <span className="kt-row-s text-amber-900/80"><bdi dir="ltr">{b.customerPhone}</bdi></span>
+                        )}
+                      </button>
+                      <Tag tone="sand">بانتظار العربون</Tag>
+                    </div>
+                    <Infos cols={2}>
+                      <Info label="العقار" value={b.propertyName} />
+                      <Info ltr label="التاريخ" value={`${b.checkInDate} إلى ${b.checkOutDate}`} />
+                      <Info ltr label="المبلغ" value={`${Number(b.totalPrice || 0).toLocaleString()} ر.س`} />
+                    </Infos>
+                    <Act
+                      small
+                      tone="ink"
+                      label="فتح في التقويم"
+                      onClick={goToBookingHold}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Sheet>
+      )}
 
       {/* معاينة الحارس عند الخروج: إعادة التأمين كاملاً أو خصم أضرار */}
       {guardInspectionBooking && (
@@ -2199,6 +2855,15 @@ ${prop?.iban || 'SA0380000201608010998877'}
               { id: 'deduction' as const, label: 'خصم أضرار', icon: AlertTriangle },
             ]}
           />
+
+          <FilePick
+            name={guardReceiptFile?.name}
+            placeholder="رفع إيصال التأمين المسترد"
+            onPick={handleGuardReceiptChange}
+            onClear={() => setGuardReceiptFile(null)}
+            error={guardReceiptError}
+          />
+          <p className="kt-note">الإيصال اختياري للكاش، ومطلوب للتحويل البنكي.</p>
 
           {guardInspectionResult === 'deduction' && (
             <div className="kt-warn p-3.5 flex flex-col gap-3">
@@ -2321,6 +2986,464 @@ ${prop?.iban || 'SA0380000201608010998877'}
         </Sheet>
       )}
 
+      {/* تذكير الدفع: رسالة المسوق إلى العميل لإكمال المتبقي */}
+      {paymentReminderBooking && (
+        <Sheet
+          wide
+          title="تذكير الدفع"
+          icon={Bell}
+          tone="sand"
+          onClose={() => setPaymentReminderBooking(null)}
+          headerAction={
+            isAdmin ? (
+              <button
+                type="button"
+                onClick={() => setShowPaymentTemplateEditor((prev) => !prev)}
+                className={`h-[38px] px-3.5 rounded-[12px] flex items-center gap-1.5 font-bold text-xs transition-all shadow-xs cursor-pointer shrink-0 ${
+                  showPaymentTemplateEditor
+                    ? 'bg-amber-400 text-stone-900 border border-amber-300'
+                    : 'bg-amber-500/20 text-amber-200 border border-amber-400/50 hover:bg-amber-500/30 hover:text-white'
+                }`}
+                title="تعديل وتخصيص قالب رسالة تذكير الدفع وإكمال المتبقي والتأمين (خاص بالإدارة)"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>قالب تذكير الدفع</span>
+              </button>
+            ) : null
+          }
+          footer={
+            <Acts cols={3}>
+              <Act
+                stack
+                tone="jade"
+                icon={MessageCircle}
+                label="إرسال واتساب"
+                disabled={!paymentReminderText.trim()}
+                onClick={() => {
+                  openExternalUrlSafely(
+                    buildCustomerWhatsappUrl(paymentReminderBooking.customerPhone, paymentReminderText)
+                  );
+                  showToast('تم فتح واتساب لإرسال تذكير الدفع للعميل ✓');
+                  setPaymentReminderBooking(null);
+                }}
+              />
+              <Act
+                stack
+                tone="soft"
+                icon={copiedPaymentReminder ? Check : Copy}
+                label={copiedPaymentReminder ? 'تم النسخ ✓' : 'نسخ النص'}
+                onClick={() => {
+                  copyTextToClipboard(paymentReminderText, () => {
+                    setCopiedPaymentReminder(true);
+                    setTimeout(() => setCopiedPaymentReminder(false), 2500);
+                  });
+                }}
+              />
+              <Act stack tone="line" icon={X} label="إلغاء" onClick={() => setPaymentReminderBooking(null)} />
+            </Acts>
+          }
+        >
+          {/* محرر القالب للإدارة فقط عند الضغط على زر الترويسة */}
+          {showPaymentTemplateEditor && isAdmin && (
+            <div className="p-3.5 bg-gradient-to-b from-amber-50 to-orange-50/40 border border-amber-300/80 rounded-2xl shadow-xs space-y-3 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between pb-2 border-b border-amber-200/80">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-800 flex items-center justify-center">
+                    <Edit3 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h5 className="text-xs font-black text-amber-950">قالب تذكير الدفع وإكمال المتبقي والتأمين</h5>
+                    <p className="text-[10.5px] text-amber-700">تعديل الصيغة المعتمدة لرسائل الدفع (خاص بالإدارة فقط)</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPaymentTemplateEditor(false)}
+                  className="text-xs text-amber-800 hover:text-amber-950 font-bold px-2 py-1 rounded-md hover:bg-amber-200/50 transition-colors"
+                >
+                  إغلاق المحرر ✕
+                </button>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold text-stone-700 block mb-1.5">
+                  المتغيرات المتاحة (انقر لإدراج المتغير في القالب):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {PAYMENT_TEMPLATE_TAGS.map((t) => (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => {
+                        setTempPaymentTemplate((prev) => prev + ' ' + t.tag);
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold bg-white hover:bg-amber-100/60 text-stone-700 border border-amber-200 rounded-lg transition-colors shadow-2xs"
+                      title={`إدراج ${t.label}`}
+                    >
+                      {t.tag}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Field label="نص القالب المعتمد">
+                <textarea
+                  rows={6}
+                  className="kt-input kt-ta text-xs leading-relaxed font-mono"
+                  value={tempPaymentTemplate}
+                  onChange={(e) => setTempPaymentTemplate(e.target.value)}
+                  placeholder="اكتب قالب تذكير الدفع هنا..."
+                />
+              </Field>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-amber-200/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const def = INITIAL_TEMPLATES.paymentCompletion;
+                    setTempPaymentTemplate(def);
+                    showToast('تمت استعادة القالب الافتراضي');
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold text-stone-600 hover:text-stone-900 bg-white border border-stone-200 rounded-lg transition-colors hover:bg-stone-50"
+                >
+                  استعادة الافتراضي
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateMessageTemplates({ paymentCompletion: tempPaymentTemplate });
+                    const newMsg = buildPaymentReminderMessage(paymentReminderBooking, tempPaymentTemplate);
+                    setPaymentReminderText(newMsg);
+                    showToast('تم حفظ قالب تذكير الدفع وتحديث الرسالة للحجز الحالي ✓');
+                    setShowPaymentTemplateEditor(false);
+                  }}
+                  className="px-4 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg shadow-xs transition-colors flex items-center gap-1.5"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>حفظ القالب وتطبيقه ✓</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <Infos cols={2}>
+            <Info label="العميل" value={paymentReminderBooking.customerName} />
+            <Info label="العقار" value={paymentReminderBooking.propertyName} />
+            <Info hi label="المتبقي" value={`${fmtN(paymentReminderBooking.remainingAmount)} ر.س`} />
+            <Info label="جوال العميل" value={paymentReminderBooking.customerPhone} />
+          </Infos>
+          <Field label="نص رسالة تذكير الدفع (من المسوق إلى العميل)">
+            <textarea
+              rows={9}
+              className="kt-input kt-ta"
+              value={paymentReminderText}
+              onChange={(e) => setPaymentReminderText(e.target.value)}
+            />
+          </Field>
+        </Sheet>
+      )}
+
+      {/* تذكير بالخروج: رسالة من المسوقة إلى النزيل */}
+      {reminderModalBooking && (
+        <Sheet
+          wide
+          title="تذكير بالخروج"
+          icon={Clock}
+          tone="sand"
+          onClose={() => setReminderModalBooking(null)}
+          headerAction={
+            isAdmin ? (
+              <button
+                type="button"
+                onClick={() => setShowCheckoutTemplateEditor((prev) => !prev)}
+                className={`h-[38px] px-3.5 rounded-[12px] flex items-center gap-1.5 font-bold text-xs transition-all shadow-xs cursor-pointer shrink-0 ${
+                  showCheckoutTemplateEditor
+                    ? 'bg-amber-400 text-stone-900 border border-amber-300'
+                    : 'bg-amber-500/20 text-amber-200 border border-amber-400/50 hover:bg-amber-500/30 hover:text-white'
+                }`}
+                title="تعديل وتخصيص قالب رسالة تذكير الخروج (خاص بالإدارة)"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>قالب تذكير الخروج</span>
+              </button>
+            ) : null
+          }
+          footer={
+            <Acts cols={3}>
+              <Act
+                stack
+                tone="jade"
+                icon={MessageCircle}
+                label="إرسال واتساب"
+                disabled={!customReminderMsg.trim()}
+                onClick={() => {
+                  openExternalUrlSafely(
+                    buildCustomerWhatsappUrl(reminderModalBooking.customerPhone, customReminderMsg)
+                  );
+                  sendCheckoutReminder(reminderModalBooking.id);
+                  showToast('تم فتح واتساب وتأكيد إرسال تذكير الخروج للنزيل ✓');
+                  setReminderModalBooking(null);
+                }}
+              />
+              <Act
+                stack
+                tone="soft"
+                icon={copiedCheckoutReminder ? Check : Copy}
+                label={copiedCheckoutReminder ? 'تم النسخ ✓' : 'نسخ النص'}
+                onClick={() => {
+                  copyTextToClipboard(customReminderMsg, () => {
+                    setCopiedCheckoutReminder(true);
+                    setTimeout(() => setCopiedCheckoutReminder(false), 2500);
+                  });
+                }}
+              />
+              <Act stack tone="line" icon={X} label="إلغاء" onClick={() => setReminderModalBooking(null)} />
+            </Acts>
+          }
+        >
+          {showCheckoutTemplateEditor && isAdmin && (
+            <div className="p-3.5 bg-gradient-to-b from-amber-50 to-orange-50/40 border border-amber-300/80 rounded-2xl shadow-xs space-y-3 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between pb-2 border-b border-amber-200/80">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-800 flex items-center justify-center">
+                    <Edit3 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h5 className="text-xs font-black text-amber-950">قالب صيغة تذكير الخروج</h5>
+                    <p className="text-[10.5px] text-amber-700">تعديل الصيغة المعتمدة لرسائل تذكير الخروج (خاص بالإدارة فقط)</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCheckoutTemplateEditor(false)}
+                  className="text-xs text-amber-800 hover:text-amber-950 font-bold px-2 py-1 rounded-md hover:bg-amber-200/50 transition-colors"
+                >
+                  إغلاق المحرر ✕
+                </button>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold text-stone-700 block mb-1.5">
+                  المتغيرات المتاحة (انقر لإدراج المتغير في القالب):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {CHECKOUT_TEMPLATE_TAGS.map((t) => (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => {
+                        setTempCheckoutTemplate((prev) => prev + ' ' + t.tag);
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold bg-white hover:bg-amber-100/60 text-stone-700 border border-amber-200 rounded-lg transition-colors shadow-2xs"
+                      title={`إدراج ${t.label}`}
+                    >
+                      {t.tag}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Field label="نص القالب المعتمد">
+                <textarea
+                  rows={6}
+                  className="kt-input kt-ta text-xs leading-relaxed font-mono"
+                  value={tempCheckoutTemplate}
+                  onChange={(e) => setTempCheckoutTemplate(e.target.value)}
+                  placeholder="اكتب قالب تذكير الخروج هنا..."
+                />
+              </Field>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-amber-200/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const def = INITIAL_TEMPLATES.checkoutReminder;
+                    setTempCheckoutTemplate(def);
+                    showToast('تمت استعادة القالب الافتراضي');
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold text-stone-600 hover:text-stone-900 bg-white border border-stone-200 rounded-lg transition-colors hover:bg-stone-50"
+                >
+                  استعادة الافتراضي
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateMessageTemplates({ checkoutReminder: tempCheckoutTemplate });
+                    const newMsg = buildCheckoutReminderMessage(reminderModalBooking, tempCheckoutTemplate);
+                    setCustomReminderMsg(newMsg);
+                    showToast('تم حفظ قالب تذكير الخروج وتحديث الرسالة للحجز الحالي ✓');
+                    setShowCheckoutTemplateEditor(false);
+                  }}
+                  className="px-4 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg shadow-xs transition-colors flex items-center gap-1.5"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>حفظ القالب وتطبيقه ✓</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <Infos cols={2}>
+            <Info label="العميل" value={reminderModalBooking.customerName} />
+            <Info label="العقار" value={reminderModalBooking.propertyName} />
+            <Info label="موعد الخروج" value={properties.find((p) => p.id === reminderModalBooking.propertyId)?.checkOutTimeText || '2:00 م'} />
+            <Info label="مبلغ التأمين" value={`${fmtN(reminderModalBooking.insuranceAmount)} ر.س`} />
+          </Infos>
+          <Field label="نص رسالة تذكير الخروج (من المسوقة إلى العميل)">
+            <textarea
+              rows={8}
+              className="kt-input kt-ta"
+              value={customReminderMsg}
+              onChange={(e) => setCustomReminderMsg(e.target.value)}
+            />
+          </Field>
+        </Sheet>
+      )}
+
+      {/* نافذة قوالب لوحة التحكم المخصصة للإدارة فقط */}
+      {dashTemplatesModalOpen && isAdmin && (
+        <Sheet
+          wide
+          title="قوالب رسائل لوحة التحكم (خاص بالإدارة)"
+          icon={FileText}
+          tone="sand"
+          onClose={() => setDashTemplatesModalOpen(false)}
+          footer={
+            <Acts cols={2}>
+              <Act
+                stack
+                tone="jade"
+                icon={Check}
+                label="حفظ التعديلات واعتماد القوالب"
+                onClick={() => {
+                  updateMessageTemplates({
+                    paymentCompletion: tempDashPaymentTpl,
+                    checkoutReminder: tempDashCheckoutTpl,
+                  });
+                  showToast('تم حفظ قوالب لوحة التحكم بنجاح ✓');
+                  setDashTemplatesModalOpen(false);
+                }}
+              />
+              <Act stack tone="line" icon={X} label="إغلاق" onClick={() => setDashTemplatesModalOpen(false)} />
+            </Acts>
+          }
+        >
+          <Seg
+            label="اختر القالب للتعديل"
+            value={dashTemplateTab}
+            onChange={(val) => setDashTemplateTab(val as 'payment' | 'checkout')}
+            items={[
+              { id: 'payment', label: 'قالب تذكير الدفع والمتبقي' },
+              { id: 'checkout', label: 'قالب تذكير الخروج' },
+            ]}
+          />
+
+          {dashTemplateTab === 'payment' ? (
+            <div className="space-y-3">
+              <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl">
+                <p className="text-xs text-amber-900 leading-relaxed font-medium">
+                  يُستخدم هذا القالب كصيغة رسمية لإشعار العميل بسداد المبلغ المتبقي ومبلغ التأمين وتزويده ببيانات الحساب البنكي المعتمد.
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold text-stone-700 block mb-1.5">
+                  المتغيرات المتاحة (انقر لإدراج المتغير في القالب):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {PAYMENT_TEMPLATE_TAGS.map((t) => (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => {
+                        setTempDashPaymentTpl((prev) => prev + ' ' + t.tag);
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold bg-white hover:bg-amber-100/60 text-stone-700 border border-amber-200 rounded-lg transition-colors shadow-2xs"
+                      title={`إدراج ${t.label}`}
+                    >
+                      {t.tag}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Field label="نص قالب تذكير الدفع وإكمال المتبقي">
+                <textarea
+                  rows={8}
+                  className="kt-input kt-ta text-xs font-mono leading-relaxed"
+                  value={tempDashPaymentTpl}
+                  onChange={(e) => setTempDashPaymentTpl(e.target.value)}
+                />
+              </Field>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTempDashPaymentTpl(INITIAL_TEMPLATES.paymentCompletion);
+                    showToast('تمت استعادة القالب الافتراضي لتذكير الدفع');
+                  }}
+                  className="text-xs text-stone-600 hover:text-stone-900 underline font-semibold"
+                >
+                  استعادة النص الافتراضي لهذا القالب
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl">
+                <p className="text-xs text-amber-900 leading-relaxed font-medium">
+                  يُستخدم هذا القالب لتذكير العميل بموعد تسجيل الخروج في يوم المغادرة وتنبيهه لعدم التأخر حفاظاً على مبلغ التأمين.
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold text-stone-700 block mb-1.5">
+                  المتغيرات المتاحة (انقر لإدراج المتغير في القالب):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {CHECKOUT_TEMPLATE_TAGS.map((t) => (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => {
+                        setTempDashCheckoutTpl((prev) => prev + ' ' + t.tag);
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold bg-white hover:bg-amber-100/60 text-stone-700 border border-amber-200 rounded-lg transition-colors shadow-2xs"
+                      title={`إدراج ${t.label}`}
+                    >
+                      {t.tag}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Field label="نص قالب تذكير الخروج">
+                <textarea
+                  rows={8}
+                  className="kt-input kt-ta text-xs font-mono leading-relaxed"
+                  value={tempDashCheckoutTpl}
+                  onChange={(e) => setTempDashCheckoutTpl(e.target.value)}
+                />
+              </Field>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTempDashCheckoutTpl(INITIAL_TEMPLATES.checkoutReminder);
+                    showToast('تمت استعادة القالب الافتراضي لتذكير الخروج');
+                  }}
+                  className="text-xs text-stone-600 hover:text-stone-900 underline font-semibold"
+                >
+                  استعادة النص الافتراضي لهذا القالب
+                </button>
+              </div>
+            </div>
+          )}
+        </Sheet>
+      )}
+
       {/* 2) سداد وتحصيل المتبقي */}
       {remainingPaymentBooking && (
         <Sheet
@@ -2350,7 +3473,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                     guardsList?.find((g) => g.assignedPropertyId === remainingPaymentBooking.propertyId) || guard;
                   openExternalUrlSafely(
                     buildCustomerWhatsappUrl(
-                      propGuard?.phone || '0598881234',
+                      propGuard?.phone || '',
                       getRemainingCashGuardText(remainingPaymentBooking)
                     )
                   );
@@ -2432,7 +3555,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                     guardsList?.find((g) => g.assignedPropertyId === insuranceActionBooking.propertyId) || guard;
                   openExternalUrlSafely(
                     buildCustomerWhatsappUrl(
-                      propGuard?.phone || '0598881234',
+                      propGuard?.phone || '',
                       getInsuranceCashGuardText(insuranceActionBooking)
                     )
                   );
@@ -2523,7 +3646,7 @@ ${prop?.iban || 'SA0380000201608010998877'}
                   const propGuard =
                     guardsList?.find((g) => g.assignedPropertyId === refundModalBooking.propertyId) || guard;
                   openExternalUrlSafely(
-                    buildCustomerWhatsappUrl(propGuard?.phone || '0598881234', getGuardCashRefundText(refundModalBooking))
+                    buildCustomerWhatsappUrl(propGuard?.phone || '', getGuardCashRefundText(refundModalBooking))
                   );
                 }}
               />
@@ -2600,6 +3723,68 @@ ${prop?.iban || 'SA0380000201608010998877'}
       )}
 
       {/* 5) إنهاء الحجز وتوثيق التأمين */}
+      {breakfastInfoBooking && (() => {
+        const bk = breakfastInfoBooking;
+        const prop = properties.find((p) => p.id === bk.propertyId);
+        const nights = Math.max(1, bk.nightsCount || 1);
+        return (
+          <Sheet
+            title="الفطور"
+            icon={Coffee}
+            tone="sand"
+            onClose={() => setBreakfastInfoBooking(null)}
+            footer={
+              <Acts cols={1}>
+                <Act tone="line" icon={X} label="إغلاق" onClick={() => setBreakfastInfoBooking(null)} />
+              </Acts>
+            }
+          >
+            <BkHead bk={bk} />
+            <Infos cols={2}>
+              <Info label="نوع الفطور" value={bk.breakfastOption || 'فطور'} />
+              <Info
+                hi
+                label="سعر الفطور"
+                value={bk.breakfastPrice ? `${fmtN(bk.breakfastPrice)} ر.س${nights > 1 ? ` · ${nights} ليالٍ` : ''}` : 'غير محدد'}
+              />
+              <Info wide label="وقت الفطور" value={prop?.breakfastTimeText || 'لم يُحدَّد بعد — يُكتب في ضبط الأسعار ← وجبة الإفطار'} />
+              {!!bk.breakfastDiscount && <Info label="الخصم" value={`${fmtN(bk.breakfastDiscount)} ر.س`} />}
+            </Infos>
+            {prop?.breakfastNote && <p className="kt-note">{prop.breakfastNote}</p>}
+          </Sheet>
+        );
+      })()}
+
+      {coordinatorInfoBooking && (() => {
+        const bk = coordinatorInfoBooking;
+        const list = bk.coordinatorServicesList || [];
+        return (
+          <Sheet
+            title="خدمة المنسقة"
+            icon={Users}
+            tone="amy"
+            onClose={() => setCoordinatorInfoBooking(null)}
+            footer={
+              <Acts cols={1}>
+                <Act tone="line" icon={X} label="إغلاق" onClick={() => setCoordinatorInfoBooking(null)} />
+              </Acts>
+            }
+          >
+            <BkHead bk={bk} />
+            <Infos cols={2}>
+              <Info label="المنسقة" value={bk.coordinatorName || 'غير محددة'} />
+              <Info hi label="سعر الخدمة" value={bk.coordinatorPrice ? `${fmtN(bk.coordinatorPrice)} ر.س` : 'غير محدد'} />
+              <Info wide label="اسم الخدمة" value={bk.coordinatorService || 'لم تُحدَّد خدمة'} />
+              {bk.coordinatorPhone && <Info wide ltr label="جوال المنسقة" value={bk.coordinatorPhone} />}
+            </Infos>
+            {list.length > 1 &&
+              list.map((s) => (
+                <Row key={s.id} icon={Users} title={s.title} sub={`${s.coordinatorName} · ${fmtN(s.price)} ر.س`} />
+              ))}
+          </Sheet>
+        );
+      })()}
+
       {finishBookingModal && (
         <Sheet
           title="إنهاء الحجز"
@@ -2640,14 +3825,6 @@ ${prop?.iban || 'SA0380000201608010998877'}
               </p>
             </>
           )}
-          <FilePick
-            name={finishReceiptFile?.name}
-            placeholder="رفع إيصال التأمين المسترد"
-            onPick={handleFinishReceiptChange}
-            onClear={() => setFinishReceiptFile(null)}
-            error={finishFileError}
-          />
-          <p className="kt-note">الإيصال اختياري للكاش، ومطلوب للتحويل البنكي.</p>
           <TextField
             label="ملاحظات الإنهاء (اختياري)"
             value={finishNotes}

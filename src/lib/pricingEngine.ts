@@ -80,10 +80,8 @@ export function resolveUnitNightPrice(
   }
 
   // 2) مواسم التسعير المخصصة customPricingPeriods
-  const customPeriodPrice = getCustomPeriodPriceForUnit(unit, dateKey, customPeriods, wk);
-  if (customPeriodPrice !== null) {
-    return customPeriodPrice;
-  }
+  // (معطّل: تمت إزالة مواسم التسعير من الواجهة، ولا يجوز أن تؤثر بيانات قديمة منها على الأسعار)
+  void getCustomPeriodPriceForUnit;
 
   // 3) سعر الويكند (الخميس والجمعة) أو وسط الأسبوع
   return wk ? unit.basePriceWeekend : unit.basePriceWeekday;

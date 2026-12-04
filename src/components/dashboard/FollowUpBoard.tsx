@@ -12,7 +12,7 @@ import {
   SlideToConfirm,
   StatusChip,
 } from '../ui/lux';
-import { BellRing, Send, X, Shield, Users } from 'lucide-react';
+import { BellRing, Send, X, Shield, Users, Phone, Coffee, UserRound } from 'lucide-react';
 import { Sheet, Field, Row, Acts, Act } from '../ui/kit';
 
 type Role = 'admin' | 'guard' | 'marketer';
@@ -54,6 +54,20 @@ interface Props {
   onGuardConfirm?: (kind: 'arrive' | 'exit', b: Booking) => void;
   sendAlert: (p: { bookingId: string; to: 'guard' | 'marketer'; title: string; text: string }) => void;
   notify: (msg: string) => void;
+  /** صف إجراءات البطاقة (يظهر أسفل المسار في تبويب دخول اليوم) */
+  renderArrivalActions?: (b: Booking) => React.ReactNode;
+  /** صف إجراءات الخروج (يظهر أسفل المسار في تبويب خروج اليوم) */
+  renderDepartureActions?: (b: Booking) => React.ReactNode;
+  /** مربع البحث (يظهر أعلى أقسام المتابعة) */
+  searchSlot?: React.ReactNode;
+  /** مطابقة نص البحث لتصفية قائمة التبويب الحالي */
+  matches?: (b: Booking) => boolean;
+  /** الضغط على شريحة الفطور يفتح نافذة سعر ووقت الفطور */
+  onBreakfastInfo?: (b: Booking) => void;
+  /** الضغط على شريحة المنسقة يفتح نافذة الخدمة */
+  onCoordinatorInfo?: (b: Booking) => void;
+  /** طلب خارجي لتبديل التبويب (من بطاقات الأرقام) */
+  tabRequest?: { tab: Tab; n: number };
 }
 
 const who = (b: Booking) => `${b.customerName} (${b.bookingNumber})`;
@@ -184,7 +198,7 @@ const isArrived = (b: Booking) => Boolean(b.guestArrived || b.arrivalConfirmedAt
 
 /* ═════════════════════════ مسار الإقامة (5 جواهر) ═════════════════════════ */
 
-const StayTracker: React.FC<{ flags: boolean[]; dark: boolean }> = ({ flags, dark }) => {
+const StayTracker: React.FC<{ flags: boolean[]; dark: boolean; ruby?: boolean }> = ({ flags, dark, ruby }) => {
   const firstPending = flags.findIndex((f) => !f);
   return (
     <div className="flex items-start" aria-label="مراحل الحجز">
@@ -192,7 +206,9 @@ const StayTracker: React.FC<{ flags: boolean[]; dark: boolean }> = ({ flags, dar
         const state: 'done' | 'now' | 'next' = on ? 'done' : i === firstPending ? 'now' : 'next';
         const face =
           state === 'done'
-            ? { background: dark ? 'rgba(46,158,134,.18)' : '#E1F3EE', boxShadow: `inset 0 0 0 2px ${C.jade}`, color: dark ? '#8FE0CB' : '#1F8A72' }
+            ? ruby
+              ? { background: dark ? 'rgba(184,67,94,.2)' : '#FBE9ED', boxShadow: 'inset 0 0 0 2px #9E2A48', color: dark ? '#F0A3B6' : '#8A1F3C' }
+              : { background: dark ? 'rgba(46,158,134,.18)' : '#E1F3EE', boxShadow: `inset 0 0 0 2px ${C.jade}`, color: dark ? '#8FE0CB' : '#1F8A72' }
             : state === 'now'
             ? { background: dark ? 'rgba(217,147,43,.16)' : '#FBEFD9', boxShadow: `inset 0 0 0 2px ${C.sand}`, color: dark ? '#F2C27A' : '#B97A12' }
             : { background: dark ? 'rgba(255,255,255,.04)' : '#fff', border: `2px dashed ${dark ? 'rgba(191,178,220,.35)' : '#D9CFEA'}`, color: dark ? '#8E82AE' : '#A89BC4' };
@@ -213,7 +229,7 @@ const StayTracker: React.FC<{ flags: boolean[]; dark: boolean }> = ({ flags, dar
                 {state === 'done' && (
                   <span
                     className="absolute -top-1 -left-1 w-[18px] h-[18px] rounded-full flex items-center justify-center"
-                    style={{ background: C.jade, boxShadow: `0 0 0 2px ${dark ? C.card : '#fff'}` }}
+                    style={{ background: ruby ? '#9E2A48' : C.jade, boxShadow: `0 0 0 2px ${dark ? C.card : '#fff'}` }}
                   >
                     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M5 12.5l4.5 4.5L19 7.5" />
@@ -267,6 +283,9 @@ interface CardProps {
   onCompose: (t: Template) => void;
   onPill: (kind: 'arrive' | 'exit') => void;
   onSlide: (kind: 'arrive' | 'exit') => void;
+  arrivalActions?: React.ReactNode;
+  onBreakfastInfo?: (b: Booking) => void;
+  onCoordinatorInfo?: (b: Booking) => void;
 }
 
 const BookingCard: React.FC<CardProps> = ({
@@ -283,6 +302,9 @@ const BookingCard: React.FC<CardProps> = ({
   onCompose,
   onPill,
   onSlide,
+  arrivalActions,
+  onBreakfastInfo,
+  onCoordinatorInfo,
 }) => {
   const arrived = isArrived(b);
   const stageFlags = [stages.isEntered, stages.isRemainingPaid, stages.isInsurancePaid, stages.isCheckedOut, stages.isInsuranceRefunded];
@@ -294,6 +316,9 @@ const BookingCard: React.FC<CardProps> = ({
   const actionKind: 'arrive' | 'exit' | null = canArrive ? 'arrive' : canExit ? 'exit' : null;
 
   const remainingPaid = (b.remainingAmount || 0) <= 0;
+  const hasBreakfast = !(b.withoutBreakfast || (!b.breakfastOption && !b.breakfastPrice));
+  const hasCoordinator = Boolean(b.coordinatorName || b.coordinatorService);
+  const marketerLabel = (b.marketerName || '').replace(/\s*[(（][^)）]*[)）]\s*$/, '').trim();
   const insurancePaid = Boolean(stages.isInsurancePaid);
 
   const txt = dark ? C.snow : C.txt;
@@ -303,7 +328,7 @@ const BookingCard: React.FC<CardProps> = ({
   const statusChip =
     tab === 'out' ? (
       b.checkedOut ? (
-        <StatusChip kind="jade" dark={dark} lead={<LuxIcon name="check" size={16} />}>
+        <StatusChip kind="garnet" dark={dark} lead={<LuxIcon name="check" size={16} />}>
           خرج {latin(b.checkedOutAt)}
         </StatusChip>
       ) : (
@@ -378,31 +403,77 @@ const BookingCard: React.FC<CardProps> = ({
         )}
       </div>
 
-      {/* الشارات */}
-      <div className="flex flex-wrap gap-2">
-        {statusChip}
-        {remainingPaid ? (
-          <StatusChip kind="jade" dark={dark} lead={<LuxIcon name="check" size={16} />}>
-            المتبقي مسدد
-          </StatusChip>
-        ) : (
-          <StatusChip kind="sand" dark={dark} lead={<LuxIcon name="cash" size={16} />}>
-            متبقي {fmt(b.remainingAmount)}
-          </StatusChip>
-        )}
-        {insurancePaid ? (
-          <StatusChip kind="jade" dark={dark} lead={<LuxIcon name="check" size={16} />}>
-            التأمين مسدد
-          </StatusChip>
-        ) : (
-          <StatusChip kind="sapphire" dark={dark} lead={<LuxIcon name="shield" size={16} />}>
-            تأمين {fmt(b.insuranceAmount)}
-          </StatusChip>
-        )}
-      </div>
+      {/* الشارات: تبويب الدخول = جوال العميل ثم الفطور ثم المنسقة ثم المسوق (يُخفى ما لا ينطبق على مكان الإقامة) */}
+      {tab === 'in' ? (
+        <div className="flex flex-wrap gap-2">
+          {b.customerPhone && (
+            <StatusChip kind="sapphire" dark={dark} lead={<Phone size={15} />}>
+              <a href={`tel:${b.customerPhone}`} dir="ltr" style={{ color: 'inherit' }}>
+                {b.customerPhone}
+              </a>
+            </StatusChip>
+          )}
+          {hasBreakfast && (
+            <button type="button" className="cursor-pointer" aria-label="تفاصيل الفطور" onClick={() => onBreakfastInfo?.(b)}>
+              <StatusChip kind="sand" dark={dark} lead={<Coffee size={15} />}>
+                {b.breakfastOption || 'فطور'}
+              </StatusChip>
+            </button>
+          )}
+          {hasCoordinator && (
+            <button type="button" className="cursor-pointer" aria-label="تفاصيل خدمة المنسقة" onClick={() => onCoordinatorInfo?.(b)}>
+              <StatusChip kind="jade" dark={dark} lead={<UserRound size={15} />}>
+                {b.coordinatorName ? `منسقة: ${b.coordinatorName}` : 'منسقة'}
+              </StatusChip>
+            </button>
+          )}
+          {marketerLabel && (
+            <StatusChip kind="sapphire" dark={dark} lead={<Users size={15} />}>
+              {marketerLabel}
+            </StatusChip>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          {statusChip}
+          {tab === 'out' && b.customerPhone && (
+            <StatusChip kind="sapphire" dark={dark} lead={<Phone size={15} />}>
+              <a href={`tel:${b.customerPhone}`} dir="ltr" style={{ color: 'inherit' }}>
+                {b.customerPhone}
+              </a>
+            </StatusChip>
+          )}
+          {tab === 'out' && marketerLabel && (
+            <StatusChip kind="sapphire" dark={dark} lead={<Users size={15} />}>
+              {marketerLabel}
+            </StatusChip>
+          )}
+          {remainingPaid ? (
+            <StatusChip kind={tab === 'out' ? 'garnet' : 'jade'} dark={dark} lead={<LuxIcon name="check" size={16} />}>
+              المتبقي مسدد
+            </StatusChip>
+          ) : (
+            <StatusChip kind="sand" dark={dark} lead={<LuxIcon name="cash" size={16} />}>
+              متبقي {fmt(b.remainingAmount)}
+            </StatusChip>
+          )}
+          {insurancePaid ? (
+            <StatusChip kind={tab === 'out' ? 'garnet' : 'jade'} dark={dark} lead={<LuxIcon name="check" size={16} />}>
+              التأمين مسدد
+            </StatusChip>
+          ) : (
+            <StatusChip kind="sapphire" dark={dark} lead={<LuxIcon name="shield" size={16} />}>
+              تأمين {fmt(b.insuranceAmount)}
+            </StatusChip>
+          )}
+        </div>
+      )}
 
-      {/* مسار الإقامة */}
-      {tab === 'track' && <StayTracker flags={stageFlags} dark={dark} />}
+      {/* مسار الحجز (تبويب الدخول) ومسار الإقامة (تبويب التتبع) */}
+      {(tab === 'track' || tab === 'in' || tab === 'out') && <StayTracker flags={stageFlags} dark={dark} ruby={tab === 'out'} />}
+
+      {/* إجراءات الحجز أسفل المسار (تبويب الدخول) */}
+      {(tab === 'in' || tab === 'out') && arrivalActions}
 
       {/* آخر تنبيه */}
       {b.lastAlert && (
@@ -432,7 +503,7 @@ const BookingCard: React.FC<CardProps> = ({
       )}
 
       {/* الإجراء الرئيسي */}
-      {tab !== 'track' && actionKind && !flash && (
+      {tab !== 'track' && !(tab === 'out' && actionKind === 'exit') && actionKind && !flash && (
         <>
           {dark ? (
             <SlideToConfirm
@@ -440,10 +511,11 @@ const BookingCard: React.FC<CardProps> = ({
               icon={actionKind === 'arrive' ? 'in' : 'out'}
               onConfirm={() => onSlide(actionKind)}
             />
-          ) : (
+          ) : actionKind === 'arrive' ? null : (
+            // زر «تأكيد وصول العميل» أُلغي: مكرر لخطوة «وصول» في صف المراحل أسفل المسار
             <PrimaryPill
-              label={actionKind === 'arrive' ? 'تأكيد وصول العميل' : 'تأكيد النظافة والخروج'}
-              icon={actionKind === 'arrive' ? 'in' : 'out'}
+              label="تأكيد النظافة والخروج"
+              icon="out"
               onClick={() => onPill(actionKind)}
             />
           )}
@@ -465,7 +537,7 @@ const BookingCard: React.FC<CardProps> = ({
       )}
 
       {/* الردود السريعة */}
-      {tab !== 'track' && templates.length > 0 && (
+      {tab !== 'track' && tab !== 'in' && tab !== 'out' && templates.length > 0 && (
         <div
           className="grid gap-x-1 gap-y-3"
           style={{
@@ -500,8 +572,18 @@ export const FollowUpBoard: React.FC<Props> = ({
   onGuardConfirm,
   sendAlert,
   notify,
+  renderArrivalActions,
+  renderDepartureActions,
+  searchSlot,
+  matches,
+  onBreakfastInfo,
+  onCoordinatorInfo,
+  tabRequest,
 }) => {
   const [tab, setTab] = useState<Tab>('in');
+  useEffect(() => {
+    if (tabRequest) setTab(tabRequest.tab);
+  }, [tabRequest]);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [flash, setFlash] = useState<Record<string, string>>({});
   const [compose, setCompose] = useState<{ b: Booking; kind: Kind; key: string; to: 'guard' | 'marketer'; title: string; text: string } | null>(null);
@@ -527,7 +609,7 @@ export const FollowUpBoard: React.FC<Props> = ({
     return list.filter((t) => (!t.show || t.show(b)) && !(arrivedNow && (t.key === 'g-late' || t.key === 'm-prep')));
   };
 
-  const list = tab === 'in' ? arrivals : tab === 'out' ? departures : inStay;
+  const list = (tab === 'in' ? arrivals : tab === 'out' ? departures : inStay).filter((b) => !matches || matches(b));
   const kindOf: Kind = tab === 'out' ? 'out' : 'in';
 
   const openCompose = (b: Booking, t: Template) =>
@@ -646,6 +728,9 @@ export const FollowUpBoard: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* البحث */}
+      {searchSlot}
+
       {/* الأقسام */}
       <div
         role="group"
@@ -698,6 +783,15 @@ export const FollowUpBoard: React.FC<Props> = ({
               onCompose={(t) => openCompose(b, t)}
               onPill={(k) => onGuardAction(k, b)}
               onSlide={(k) => slide(k, b)}
+              arrivalActions={
+                tab === 'in' && renderArrivalActions
+                  ? renderArrivalActions(b)
+                  : tab === 'out' && renderDepartureActions
+                  ? renderDepartureActions(b)
+                  : undefined
+              }
+              onBreakfastInfo={onBreakfastInfo}
+              onCoordinatorInfo={onCoordinatorInfo}
             />
           ))}
         </div>

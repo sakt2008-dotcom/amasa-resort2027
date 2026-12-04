@@ -24,7 +24,6 @@ import { BookingModal } from './components/modals/BookingModal';
 import { NotificationsModal } from './components/modals/NotificationsModal';
 import { CalendarTab } from './components/calendar/CalendarTab';
 import { BookingsTab } from './components/bookings/BookingsTab';
-import { SupervisorTab } from './components/supervisor/SupervisorTab';
 import { DashboardTab } from './components/dashboard/DashboardTab';
 import { PropertiesTab } from './components/properties/PropertiesTab';
 import { MarketersTab } from './components/marketers/MarketersTab';
@@ -85,7 +84,6 @@ const MainAppContent: React.FC = () => {
     canViewGuardTasks ||
     canViewCalendar ||
     canViewBookings ||
-    canViewSupervisor ||
     canViewProperties ||
     canViewMarketers ||
     canViewMore ||
@@ -99,17 +97,15 @@ const MainAppContent: React.FC = () => {
       'guard-tasks': canViewGuardTasks,
       calendar: canViewCalendar,
       bookings: canViewBookings,
-      supervisor: canViewSupervisor,
       properties: canViewProperties,
       marketers: canViewMarketers,
       more: canViewMore,
       'kayan-detergents': canViewKayanDetergents,
     };
     if (!allowedMap[activeTab]) {
-      const order: Array<'dashboard' | 'bookings' | 'supervisor' | 'guard-tasks' | 'calendar' | 'properties' | 'marketers' | 'kayan-detergents' | 'more'> = [
+      const order: Array<'dashboard' | 'bookings' | 'guard-tasks' | 'calendar' | 'properties' | 'marketers' | 'kayan-detergents' | 'more'> = [
         'dashboard',
         'bookings',
-        'supervisor',
         'guard-tasks',
         'calendar',
         'properties',
@@ -265,7 +261,6 @@ const MainAppContent: React.FC = () => {
           <>
             {activeTab === 'calendar' && canViewCalendar && <CalendarTab />}
             {activeTab === 'bookings' && canViewBookings && <BookingsTab />}
-            {activeTab === 'supervisor' && canViewSupervisor && <SupervisorTab />}
             {activeTab === 'dashboard' && canViewDashboard && <DashboardTab />}
             {activeTab === 'guard-tasks' && canViewGuardTasks && <GuardTasksTab />}
             {activeTab === 'properties' && canViewProperties && <PropertiesTab />}

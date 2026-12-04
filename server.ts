@@ -11,7 +11,7 @@ import { createRequire } from 'module';
 import type webpushType from 'web-push';
 import { initializeApp as initAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
-import { doesPushSubscriberMatchTarget, PushSubscriberMeta } from './src/lib/pushMatching';
+import { doesPushSubscriberMatchTarget, type PushSubscriberMeta } from './src/lib/pushMatching.ts';
 
 const require = createRequire(import.meta.url);
 const webpush = require('web-push') as typeof webpushType;

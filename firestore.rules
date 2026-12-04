@@ -56,7 +56,6 @@ service cloud.firestore {
     function isAdmin() {
       return isVerifiedEmail() && (
         isOwnerEmail() ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (userExistsInDirectory() && userDirectoryDoc().role == 'admin')
       );
     }
@@ -64,7 +63,6 @@ service cloud.firestore {
     function isAuthorizedStaff() {
       return isVerifiedEmail() && (
         isOwnerEmail() ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         userExistsInDirectory()
       );
     }
@@ -72,9 +70,7 @@ service cloud.firestore {
     function isAuthorizedListRecord() {
       return isAuthorizedStaff() && (
         isOwnerEmail() ||
-        (existing().authorizedEmails is list &&
-          existing().authorizedEmails.size() <= 50 &&
-          authEmail() in existing().authorizedEmails)
+        authEmail() in existing().authorizedEmails
       );
     }
 
@@ -209,9 +205,7 @@ service cloud.firestore {
       allow list: if isVerifiedEmail() && (
         isOwnerEmail() ||
         existing().email == authEmail() ||
-        (existing().adminEmails is list &&
-          existing().adminEmails.size() <= 20 &&
-          authEmail() in existing().adminEmails)
+        authEmail() in existing().adminEmails
       );
       allow create: if isAdmin() &&
         isValidEmailKey(emailKey) &&

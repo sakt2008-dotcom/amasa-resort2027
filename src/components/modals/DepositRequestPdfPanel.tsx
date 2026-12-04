@@ -3,7 +3,7 @@ import { Download, Send, Loader2, FileText, Eye, EyeOff, AlertCircle, CheckCircl
 import type { Property } from '../../types';
 import { useApp } from '../../context/AppContext';
 import { resolveBankInfo } from '../../lib/propertyUtils';
-import { BankQrField } from '../properties/BankQrField';
+import { BankQrField, CopyIbanButton } from '../properties/BankQrField';
 import { Act, Acts, Field, Head } from '../ui/kit';
 import { DepositRequestDocument, DepositRequestData } from '../contracts/DepositRequestDocument';
 import { formatArabicGregorianDate, formatNightsArabicLabel, sendOrDownloadPdfDocument } from '../../lib/contractPdf';
@@ -53,7 +53,7 @@ export const DepositRequestPdfPanel: React.FC<{ input: DepositPdfInput }> = ({ i
   const [iban, setIban] = useState(bank.iban);
   const [qrImage, setQrImage] = useState(bank.qrImage);
   const [accountCode, setAccountCode] = useState(() => readSavedBank(property.id).accountCode || '');
-  const [note, setNote] = useState('');
+  const [note, setNote] = useState(property.depositRequestTemplate || '');
   const [showPreview, setShowPreview] = useState(true);
   const [busy, setBusy] = useState<'share' | 'download' | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -87,6 +87,14 @@ export const DepositRequestPdfPanel: React.FC<{ input: DepositPdfInput }> = ({ i
       accountCode: accountCode.trim() || undefined,
       qrImage: qrImage || undefined,
       note: note.trim() || undefined,
+      breakfastText:
+        ((property.sections || []).find((s) => s.id === input.sectionId)?.hasBreakfast ?? property.hasBreakfast)
+          ? 'يوجد إفطار'
+          : 'لا يوجد إفطار',
+      coordinatorText:
+        ((property.sections || []).find((s) => s.id === input.sectionId)?.hasCoordinatorServices ?? property.hasCoordinatorServices)
+          ? 'تتوفر خدمة تنسيق'
+          : 'لا توجد خدمة تنسيق',
     };
   }, [issuedAt, requestNo, holdMinutes, property, input, bankName, accountHolder, iban, accountCode, qrImage, note]);
 
@@ -131,6 +139,7 @@ export const DepositRequestPdfPanel: React.FC<{ input: DepositPdfInput }> = ({ i
         </Field>
         <Field label="رقم الآيبان (IBAN)" className="kt-wide">
           <input type="text" dir="ltr" value={iban} onChange={(e) => setIban(e.target.value)} className="kt-input kt-num" placeholder="SA…" />
+          <div style={{ marginTop: 6 }}><CopyIbanButton iban={iban} /></div>
         </Field>
         <Field label="رمز QR للحساب" hint="يُحفظ من صفحة العقار، ويمكن تغييره هنا لهذا الملف فقط" className="kt-wide">
           <BankQrField value={qrImage} onChange={setQrImage} />

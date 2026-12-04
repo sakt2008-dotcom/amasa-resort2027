@@ -18,7 +18,6 @@ import {
   PartyPopper,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { INITIAL_JOURNEY_MILESTONE_TASKS } from '../../data/mock';
 import { STORAGE_KEYS, StorageService } from '../../lib/storage';
 import { Booking, JourneyMilestoneTask, MilestoneStation, MilestoneStaffRole, MilestoneTaskStatus } from '../../types';
 
@@ -33,7 +32,7 @@ export const CustomerJourneyMilestoneTracker: React.FC = () => {
 
   const [journeyMilestoneTasks, setJourneyMilestoneTasks] = useState<JourneyMilestoneTask[]>(() => {
     const saved = StorageService.get<JourneyMilestoneTask[]>(STORAGE_KEYS.JOURNEY_MILESTONE_TASKS, []);
-    return saved && saved.length > 0 ? saved : INITIAL_JOURNEY_MILESTONE_TASKS;
+    return Array.isArray(saved) ? saved : [];
   });
 
   useEffect(() => {

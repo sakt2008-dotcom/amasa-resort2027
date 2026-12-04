@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:server": "tsx server.ts",
+    "start": "node server.ts",
     "prebuild": "node scripts/bump-version.mjs",
     "build": "vite build",
     "preview": "vite preview",

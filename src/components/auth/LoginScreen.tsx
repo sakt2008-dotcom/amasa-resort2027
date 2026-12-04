@@ -27,7 +27,7 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
-  const { loginWithGoogleAuth, refreshFromServer, syncStatus } = useApp();
+  const { loginWithGoogleAuth, refreshFromServer, syncStatus, authErrorMessage, clearAuthError } = useApp();
 
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [isRefreshingServer, setIsRefreshingServer] = useState(false);
@@ -53,11 +53,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
   }, [isGoogleLoading]);
 
   useEffect(() => {
+    if (authErrorMessage) {
+      setResumableEmail(null);
+      setFeedback({
+        type: 'error',
+        title: 'الدخول غير مصرح به',
+        description: authErrorMessage,
+      });
+    }
+  }, [authErrorMessage]);
+
+  useEffect(() => {
     let explicitLogout = false;
     try {
       explicitLogout = localStorage.getItem(STORAGE_KEYS.AUTH) === '0';
     } catch {}
-    if (explicitLogout) {
+    if (explicitLogout || authErrorMessage) {
       setResumableEmail(null);
       return;
     }
@@ -69,7 +80,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
       }
     });
     return () => unsub();
-  }, []);
+  }, [authErrorMessage]);
 
   const handleResetLocalSwCache = async () => {
     try {
@@ -91,6 +102,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
       setResumableEmail(null);
       return;
     }
+    clearAuthError();
     setFeedback(null);
     setIsGoogleLoading(true);
     try {
@@ -127,6 +139,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
   };
 
   const handleOfficialGoogleLogin = async () => {
+    clearAuthError();
     setFeedback(null);
     setShowPopupBlankHint(false);
     setIsGoogleLoading(true);
@@ -198,6 +211,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthed }) => {
 
   const handleRefreshPermissions = async () => {
     setIsRefreshingServer(true);
+    clearAuthError();
     setFeedback(null);
     try {
       if (auth.currentUser) {

@@ -57,6 +57,7 @@ import {
   KAYAN_DEFAULT_SETTINGS,
 } from '../lib/kayanDetergents';
 import { STORAGE_KEYS, StorageService } from '../lib/storage';
+import { localTodayStr } from '../lib/format';
 import {
   DEMO_SAMPLE_COMMISSION_REQUESTS,
   DEMO_SAMPLE_MARKETERS,
@@ -90,6 +91,7 @@ import {
   isLinkedEstate,
   getEstateNightPrice,
   getPartNightPrice,
+  getPartsAdminFee,
   estateBookingBlocksUnit,
   bookingOccupiesPart,
   estateOverrideKeys,
@@ -98,21 +100,9 @@ import {
 import {
   INITIAL_BOOKINGS,
   INITIAL_GUARD,
-  INITIAL_GUARDS_LIST,
-  INITIAL_LOGS,
   INITIAL_MARKETERS,
-  INITIAL_NOTIFICATIONS,
-  INITIAL_PROPERTIES,
-  MAZRAA_ESTATE,
   INITIAL_TEMPLATES,
   INITIAL_USER_ACCOUNTS,
-  INITIAL_ADMIN_BROADCASTS,
-  INITIAL_COORDINATOR_SERVICES,
-  INITIAL_COORDINATORS,
-  INITIAL_EXPENSES,
-  INITIAL_GUARD_TASKS,
-  INITIAL_GUARD_TASK_TEMPLATES,
-  INITIAL_SPECIAL_ADMIN_FEE_BOXES,
 } from '../data/mock';
 import {
   getBrowserNotificationPermission,
@@ -153,6 +143,7 @@ import {
   fetchAuthorizedUserStatusFromFirestore,
   hasMissingAuthorizedEmailsInCache,
   hydrateFromFirestoreOnce,
+  isAccountLinkedToActiveStaff,
   isCurrentUserAdmin,
   notifySyncStatus,
   OWNER_EMAIL,
@@ -164,12 +155,14 @@ import {
   pushPropertiesToFirestore,
   pushStaffMembersToFirestore,
   pushSystemStateToFirestore,
+  reconcileUserAccountsWithStaff,
   SaveResult,
   StoreData,
   subscribeFirestoreRealtime,
   subscribeSyncStatus,
   syncAuthorizedUsersToFirestore,
   SyncStatus,
+  verifyActiveAppUserInFirestore,
 } from '../services/firestoreSync';
 
 const READ_NOTIFS_STORAGE_KEY = 'amasa_read_notifs_v1';
@@ -331,6 +324,19 @@ function isNotificationVisibleToActor(
 export type ActiveTab = 'calendar' | 'bookings' | 'supervisor' | 'dashboard' | 'properties' | 'marketers' | 'more' | 'guard-tasks' | 'kayan-detergents';
 export type AuthModalMode = 'quick_select' | 'login' | 'change_password' | 'roles';
 
+export interface PendingBookingHoldFocus {
+  propertyId: string;
+  sectionId?: string;
+  dates: string[];
+  customerName?: string;
+  customerPhone?: string;
+  depositAmount?: number;
+  commissionRatePercent?: number;
+  bookingType?: BookingType;
+  targetTab?: ActiveTab;
+  createdAt: number;
+}
+
 export interface SimulationState {
   isSimulating: boolean;
   role: UserRole;
@@ -380,6 +386,8 @@ export interface AppContextType {
   addMemberByEmail: (email: string, role: UserRole, customName?: string) => Promise<{ success: boolean; message: string }>;
   isAuthenticated: boolean;
   isInitialHydrating: boolean;
+  authErrorMessage: string | null;
+  clearAuthError: () => void;
   isDemoMode: boolean;
   setIsAuthenticated: (val: boolean) => void;
   syncStatus: SyncStatus;
@@ -401,6 +409,8 @@ export interface AppContextType {
   canViewCalendar: boolean;
   canViewBookings: boolean;
   canViewSupervisor: boolean;
+  canUseSupervisorBooking: boolean;
+  canUseAdminBooking: boolean;
   canViewProperties: boolean;
   canViewMarketers: boolean;
   canViewMore: boolean;
@@ -424,7 +434,10 @@ export interface AppContextType {
   setSelectedPropertyId: (id: string) => void;
   addProperty: (propertyData: Partial<Property> & { name: string; basePriceWeekday: number }) => Property;
   updateProperty: (id: string, data: Partial<Property>) => void;
-  deleteProperty: (propertyId: string) => { success: boolean; message: string };
+  deleteProperty: (
+    propertyId: string,
+    options?: { cancelActiveBookings?: boolean }
+  ) => { success: boolean; message: string; blockedBookings?: number };
   duplicateProperty: (propertyId: string) => Property | null;
   updatePropertySection: (propertyId: string, sectionId: string, data: Partial<PropertySection>) => void;
   duplicatePropertySection: (propertyId: string, sectionId: string) => PropertySection | null;
@@ -495,6 +508,7 @@ export interface AppContextType {
   ) => void;
   updateBookingStatus: (id: string, status: Booking['status']) => void;
   cancelBooking: (id: string) => void;
+  deleteBooking: (id: string) => void;
   sendCheckoutReminder: (bookingId: string) => { whatsappUrl: string; message: string };
   sendPaymentCompletionRequest: (bookingId: string) => { whatsappUrl: string; message: string };
   sendCoordinatorWhatsAppNotification: (bookingId: string) => { whatsappUrl: string; message: string; coordinatorName: string; coordinatorPhone: string } | null;
@@ -542,6 +556,8 @@ export interface AppContextType {
     deductionAmount?: number;
     damageDescription?: string;
     damagePhotos?: { name: string; dataUrl: string }[];
+    receiptName?: string;
+    receiptDataUrl?: string;
   }) => void;
   /** إرسال إيصال إعادة التأمين للعميل */
   sendRefundReceiptToCustomer: (params: { bookingId: string; receiptName?: string; receiptDataUrl?: string }) => void;
@@ -689,6 +705,9 @@ export interface AppContextType {
   setPreselectedDateForBooking: (date: string | null) => void;
   preselectedSectionForBooking: string | null;
   setPreselectedSectionForBooking: (sectionId: string | null) => void;
+  pendingBookingHoldFocus: PendingBookingHoldFocus | null;
+  setPendingBookingHoldFocus: (focus: PendingBookingHoldFocus | null) => void;
+  openDepositHoldInCalendar: (hold: Omit<PendingBookingHoldFocus, 'createdAt'>) => void;
 
   messageTemplates: MessageTemplates;
   updateMessageTemplates: (templates: Partial<MessageTemplates>) => void;
@@ -777,6 +796,20 @@ export interface AppContextType {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
+/** مقارنة قيم JSON بغض النظر عن ترتيب المفاتيح (Firestore يعيد المفاتيح مرتبة أبجدياً) */
+const stableJson = (v: unknown): string =>
+  JSON.stringify(v, (_k, val) =>
+    val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.keys(val as Record<string, unknown>)
+          .sort()
+          .reduce((o: Record<string, unknown>, k) => {
+            o[k] = (val as Record<string, unknown>)[k];
+            return o;
+          }, {})
+      : val
+  );
+const sameAsDefault = (a: unknown, b: unknown): boolean => stableJson(a) === stableJson(b);
+
 export const AMASA_BUSINESS_PHONE = '0599525515';
 export const AMASA_BUSINESS_PHONE_INTL = '966599525515';
 
@@ -799,6 +832,7 @@ const TEMPLATE_ALIAS_GROUPS: Record<string, string[]> = {
   checkInTime: ['checkInTime', 'check_in_time', 'وقت_الدخول', 'وقت الدخول', 'الساعة'],
   checkOutDate: ['checkOutDate', 'check_out_date', 'تاريخ_الخروج', 'تاريخ الخروج', 'يوم_الخروج'],
   checkOutTime: ['checkOutTime', 'check_out_time', 'وقت_الخروج', 'وقت الخروج'],
+  breakfastTime: ['breakfastTime', 'breakfast_time', 'وقت_الفطور', 'وقت الفطور', 'موعد_الفطور', 'وقت_الإفطار', 'وقت_الافطار'],
   bookingNumber: ['bookingNumber', 'booking_number', 'رقم_الحجز', 'رقم الحجز', 'الحجز', 'bookingCode'],
   contractTerms: ['contractTerms', 'contract_terms', 'شروط_العقد', 'شروط العقد', 'الشروط_والأحكام', 'بنود_العقد', 'بنود العقد', 'terms'],
   guardName: ['guardName', 'guard_name', 'اسم_الحارس', 'اسم الحارس', 'الحارس'],
@@ -846,12 +880,70 @@ export const fillTemplate = (template: string, vars: Record<string, string | num
   return result;
 };
 
+// ===== ربط الحجوزات فوريا مع Google Sheet (ملف clode sheet) عبر Apps Script =====
+const SHEET_HOOK_URL = 'https://script.google.com/macros/s/AKfycbwfKP7j-o71LX2SsPz5ZODrnEwnlj9quudvjIWYM9dFR8jFe4UuXTQrHaugjqV_QISo/exec';
+const SHEET_HOOK_SECRET = 'amasa_7Kq2xVd9Lm4Tz8Rw';
+const SHEET_STATUS_AR: Record<string, string> = {
+  pending: 'قيد المراجعة',
+  waiting_deposit: 'بانتظار العربون',
+  pending_payment: 'بانتظار السداد',
+  confirmed: 'مؤكد',
+  completed: 'مكتمل',
+  cancelled: 'ملغي',
+};
+const SHEET_TYPE_AR: Record<string, string> = {
+  full: 'كلي',
+  partial: 'جزئي',
+  special: 'خاص',
+  admin: 'إدارة',
+  supervisor: 'مشرف',
+};
+const bookingToSheetRow = (b: any): Record<string, string | number> => ({
+  'رقم الحجز': String(b.bookingNumber || b.id || ''),
+  'الحالة': SHEET_STATUS_AR[b.status] || String(b.status || ''),
+  'العقار': String(b.propertyName || ''),
+  'القسم': String(b.sectionName || ''),
+  'اسم العميل': String(b.customerName || ''),
+  'جوال العميل': b.customerPhone ? "'" + String(b.customerPhone) : '',
+  'تاريخ الدخول': String(b.checkInDate || ''),
+  'تاريخ الخروج': String(b.checkOutDate || ''),
+  'عدد الليالي': Number(b.nightsCount || 0),
+  'سعر الليلة': Number(b.nightlyPrice || 0),
+  'الإجمالي': Number(b.totalPrice || 0),
+  'العربون المدفوع': Number(b.depositPaid || 0),
+  'المتبقي': Number(b.remainingAmount || 0),
+  'التأمين': Number(b.insuranceAmount || 0),
+  'الخصم': Number(b.discount || 0),
+  'نوع الحجز': SHEET_TYPE_AR[String(b.bookingType || '')] || String(b.bookingType || ''),
+  'المسوق': String(b.marketerName || ''),
+  'عمولة المسوق': Number(b.marketerCommission || 0),
+  'المشرف': String(b.supervisorName || ''),
+  'هامش المشرف': Number(b.supervisorFee || 0),
+  'رسوم الإدارة': Number(b.adminFee || 0),
+  'العقد موقّع': b.contractSigned ? 'نعم' : 'لا',
+  'وصل العميل': b.guestArrived ? 'نعم' : 'لا',
+  'تم الخروج': b.checkedOut ? 'نعم' : 'لا',
+  'تاريخ الإنشاء': String(b.createdAt || ''),
+  'ملاحظات': String(b.notes || ''),
+});
+const postBookingRowsToSheet = (rows: Record<string, string | number>[]) => {
+  if (!rows.length) return;
+  try {
+    const stamp = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Riyadh' });
+    const body = JSON.stringify({ secret: SHEET_HOOK_SECRET, rows: rows.map((r) => ({ ...r, 'آخر تحديث': stamp })) });
+    void fetch(SHEET_HOOK_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body }).catch(() => {});
+  } catch {
+    /* لا نعطل التطبيق إذا فشل الإرسال */
+  }
+};
+
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const isDemoMode = isPersonalDemoMode();
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
-  const [userRole, setUserRole] = useState<UserRole>(() =>
-    StorageService.getString(STORAGE_KEYS.USER_ROLE, 'admin') as UserRole
-  );
+  const [userRole, setUserRole] = useState<UserRole>(() => {
+    if (isDemoMode) return 'admin';
+    return StorageService.getString(STORAGE_KEYS.USER_ROLE, 'marketer') as UserRole;
+  });
   const [currentMarketerId, setCurrentMarketerId] = useState<string>(() => {
     const saved = StorageService.getString(STORAGE_KEYS.MARKETER_ID, '');
     if (saved === 'm1' || saved === 'm2' || saved === 'm3' || saved === 'm4' || saved === 'm5') {
@@ -874,7 +966,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       hasRawSaved = localStorage.getItem(STORAGE_KEYS.USER_ACCOUNTS) !== null;
     } catch {}
     const saved = StorageService.get<UserAccount[]>(STORAGE_KEYS.USER_ACCOUNTS, INITIAL_USER_ACCOUNTS);
-    const FAKE_MOCK_IDS = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'admin']);
+    const FAKE_MOCK_IDS = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'admin', 'guard', 'g1', 'c1', 'c2', 'c3']);
     const FAKE_EMAILS = new Set([
       'admin.amasa@gmail.com',
       'ahmed.shammari@gmail.com',
@@ -882,6 +974,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       'mohammed.gh@gmail.com',
       'reem.q@gmail.com',
       'noura.dossari@gmail.com',
+      'guard.amasa@gmail.com',
+      'guard2@amasa.app',
+      'guard3@amasa.app',
+      'guard4@amasa.app',
+      'mona.harbi@gmail.com',
+      'lama.subaie@gmail.com',
+      'shahad.tamimi@gmail.com',
     ]);
     const filtered = (Array.isArray(saved) ? saved : INITIAL_USER_ACCOUNTS).filter(
       (acc) => acc && acc.email && !FAKE_MOCK_IDS.has(acc.id) && !FAKE_EMAILS.has(acc.email.trim().toLowerCase())
@@ -913,40 +1012,63 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   });
   const [isInitialHydrating, setIsInitialHydrating] = useState<boolean>(() => !isDemoMode && isAuthenticated);
+  const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+  const clearAuthError = useCallback(() => setAuthErrorMessage(null), []);
   const [authSessionEpoch, setAuthSessionEpoch] = useState<number>(0);
   const isAuthenticatedRef = React.useRef<boolean>(isAuthenticated);
   isAuthenticatedRef.current = isAuthenticated;
 
+  const EMPTY_GUARD: Guard = { id: '', name: '', phone: '', email: '', avatar: '' };
   const [guard, setGuard] = useState<Guard>(() => {
-    const saved = StorageService.get<Guard>(STORAGE_KEYS.GUARD, INITIAL_GUARD);
-    if (!saved.assignedPropertyId) {
-      return { ...saved, assignedPropertyId: 'al-taraf', assignedPropertyName: 'الترف' };
+    if (isDemoMode) return INITIAL_GUARD;
+    const saved = StorageService.get<Guard>(STORAGE_KEYS.GUARD, EMPTY_GUARD);
+    const savedEmail = (saved?.email || '').trim().toLowerCase();
+    const isFakeGuard =
+      saved?.id === 'g1' ||
+      savedEmail === 'guard.amasa@gmail.com' ||
+      savedEmail === 'guard2@amasa.app' ||
+      savedEmail === 'guard3@amasa.app' ||
+      savedEmail === 'guard4@amasa.app';
+    if (isFakeGuard) {
+      StorageService.set(STORAGE_KEYS.GUARD, EMPTY_GUARD);
+      return EMPTY_GUARD;
     }
     return saved;
   });
 
-  const [guardsList, setGuardsList] = useState<Guard[]>(() =>
-    StorageService.get<Guard[]>(STORAGE_KEYS.GUARDS_LIST, INITIAL_GUARDS_LIST)
-  );
+  const [guardsList, setGuardsList] = useState<Guard[]>(() => {
+    const saved = StorageService.get<Guard[]>(STORAGE_KEYS.GUARDS_LIST, []);
+    if (isDemoMode) return saved;
+    const FAKE_GUARD_IDS = new Set(['g1', 'g2', 'g3', 'g4', 'guard']);
+    const FAKE_GUARD_EMAILS = new Set([
+      'guard.amasa@gmail.com',
+      'guard2@amasa.app',
+      'guard3@amasa.app',
+      'guard4@amasa.app',
+    ]);
+    const cleaned = (Array.isArray(saved) ? saved : []).filter(
+      (g) =>
+        g &&
+        !FAKE_GUARD_IDS.has(g.id) &&
+        !FAKE_GUARD_EMAILS.has((g.email || '').trim().toLowerCase())
+    );
+    if (cleaned.length !== (Array.isArray(saved) ? saved.length : 0)) {
+      StorageService.set(STORAGE_KEYS.GUARDS_LIST, cleaned);
+    }
+    return cleaned;
+  });
 
   const [properties, setProperties] = useState<Property[]>(() => {
-    const saved = StorageService.get<Property[]>(STORAGE_KEYS.PROPERTIES, INITIAL_PROPERTIES);
+    const saved = StorageService.get<Property[]>(STORAGE_KEYS.PROPERTIES, []);
     const hasOldAlmaNaya = saved.some((p) => p.id === 'alma' || p.id === 'naya');
 
     if (hasOldAlmaNaya) {
-      StorageService.set(STORAGE_KEYS.PROPERTIES, INITIAL_PROPERTIES);
-      return INITIAL_PROPERTIES;
+      StorageService.set(STORAGE_KEYS.PROPERTIES, []);
+      return [];
     }
 
-    // المزرعة (عقار = الترف + الكوخ): تُضاف تلقائياً للبيانات المحفوظة إن لم تكن موجودة
-    const needsMazraa =
-      !saved.some((p) => p.id === 'al-mazraa') &&
-      saved.some((p) => p.id === 'al-taraf') &&
-      saved.some((p) => p.id === 'al-baylasan');
-    const savedWithEstate = needsMazraa ? [...saved, MAZRAA_ESTATE] : saved;
-
-    return savedWithEstate.map((prop) => {
-      const init = INITIAL_PROPERTIES.find((p) => p.id === prop.id);
+    // لا تُضاف أي عقارات تلقائياً: القاعدة السحابية هي المرجع الوحيد
+    return saved.map((prop) => {
       let updated = { ...prop };
       // توحيد أسماء أقسام الترف المحفوظة سابقاً: قسم النساء / قسم الرجال
       if (updated.sections?.some((sec) => sec.name === 'القسم الأول (نساء)' || sec.name === 'القسم الثاني (رجال)')) {
@@ -957,29 +1079,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ),
         };
       }
-      if (!updated.assignedGuardName && init?.assignedGuardName) {
-        updated.assignedGuardId = init.assignedGuardId;
-        updated.assignedGuardName = init.assignedGuardName;
-        updated.assignedGuardPhone = init.assignedGuardPhone;
-        updated.assignedGuardNotes = init.assignedGuardNotes;
-      }
-      if (!updated.defaultBreakfastPrice) {
-        updated.defaultBreakfastPrice = init?.defaultBreakfastPrice || 150;
-      }
-      if (init?.sections && prop.hasSections !== false && (!prop.sections || prop.sections.length === 0)) {
-        updated = {
-          ...updated,
-          sections: init.sections,
-          subUnitsCount: init.subUnitsCount,
-          subtitle: init.subtitle,
-        };
-      }
       return updated;
     });
   });
 
   const [selectedPropertyId, setSelectedPropertyId] = useState<string>(() => {
-    const savedId = StorageService.getString(STORAGE_KEYS.SELECTED_PROPERTY, 'al-taraf');
+    const savedId = StorageService.getString(STORAGE_KEYS.SELECTED_PROPERTY, '');
     if (savedId === 'alma' || savedId === 'naya') {
       StorageService.set(STORAGE_KEYS.SELECTED_PROPERTY, 'hamran');
       return 'hamran';
@@ -1025,7 +1130,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   });
 
   const [bookings, setBookings] = useState<Booking[]>(() => {
-    const savedRaw = StorageService.get<Booking[]>(STORAGE_KEYS.BOOKINGS, INITIAL_BOOKINGS);
+    const savedRaw = StorageService.get<Booking[]>(STORAGE_KEYS.BOOKINGS, []);
     const saved = isPersonalDemoMode() ? attachDemoMarketers(savedRaw) : savedRaw;
     let migrated = false;
     const mapped = saved.map((b) => {
@@ -1076,26 +1181,28 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     });
 
-    const todayStr = new Date().toISOString().split('T')[0];
-    const tomorrowStr = new Date(Date.now() + 86400000).toISOString().split('T')[0];
-    const yesterdayStr = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+    if (isDemoMode) {
+      const todayStr = new Date().toISOString().split('T')[0];
+      const tomorrowStr = new Date(Date.now() + 86400000).toISOString().split('T')[0];
+      const yesterdayStr = new Date(Date.now() - 86400000).toISOString().split('T')[0];
 
-    ['bk-today-hamran', 'bk-today-in', 'bk-today-out'].forEach((demoId) => {
-      const idx = deduplicatedResult.findIndex((b) => b.id === demoId);
-      const sample = INITIAL_BOOKINGS.find((b) => b.id === demoId);
-      if (sample && idx !== -1) {
-        deduplicatedResult[idx] = {
-          ...sample,
-          ...deduplicatedResult[idx],
-          checkInDate: demoId === 'bk-today-out' ? yesterdayStr : todayStr,
-          checkOutDate: demoId === 'bk-today-out' ? todayStr : tomorrowStr,
-          breakfastOption: sample.breakfastOption,
-          coordinatorName: sample.coordinatorName,
-          coordinatorService: sample.coordinatorService,
-        };
-        migrated = true;
-      }
-    });
+      ['bk-today-hamran', 'bk-today-in', 'bk-today-out'].forEach((demoId) => {
+        const idx = deduplicatedResult.findIndex((b) => b.id === demoId);
+        const sample = INITIAL_BOOKINGS.find((b) => b.id === demoId);
+        if (sample && idx !== -1) {
+          deduplicatedResult[idx] = {
+            ...sample,
+            ...deduplicatedResult[idx],
+            checkInDate: demoId === 'bk-today-out' ? yesterdayStr : todayStr,
+            checkOutDate: demoId === 'bk-today-out' ? todayStr : tomorrowStr,
+            breakfastOption: sample.breakfastOption,
+            coordinatorName: sample.coordinatorName,
+            coordinatorService: sample.coordinatorService,
+          };
+          migrated = true;
+        }
+      });
+    }
 
     // Clean up receipts on bookings whose commission has already been transferred/paid
     for (let i = 0; i < deduplicatedResult.length; i += 1) {
@@ -1117,11 +1224,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   );
 
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>(() =>
-    StorageService.get<ActivityLog[]>(STORAGE_KEYS.LOGS, INITIAL_LOGS)
+    StorageService.get<ActivityLog[]>(STORAGE_KEYS.LOGS, [])
   );
 
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
-    StorageService.get<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, INITIAL_NOTIFICATIONS)
+    StorageService.get<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, [])
   );
 
   const [commissionRequests, setCommissionRequests] = useState<CommissionRequest[]>(() =>
@@ -1134,6 +1241,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [bookingModalOpen, setBookingModalOpen] = useState(false);
   const [preselectedDateForBooking, setPreselectedDateForBooking] = useState<string | null>(null);
   const [preselectedSectionForBooking, setPreselectedSectionForBooking] = useState<string | null>(null);
+  const [pendingBookingHoldFocus, setPendingBookingHoldFocus] = useState<PendingBookingHoldFocus | null>(null);
 
   const [messageTemplates, setMessageTemplates] = useState<MessageTemplates>(() =>
     StorageService.get<MessageTemplates>(STORAGE_KEYS.TEMPLATES, INITIAL_TEMPLATES)
@@ -1156,7 +1264,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [nowTimestamp, setNowTimestamp] = useState<number>(Date.now());
 
   const [adminBroadcasts, setAdminBroadcasts] = useState<AdminBroadcastMessage[]>(() =>
-    StorageService.get<AdminBroadcastMessage[]>(STORAGE_KEYS.ADMIN_BROADCASTS, INITIAL_ADMIN_BROADCASTS)
+    StorageService.get<AdminBroadcastMessage[]>(STORAGE_KEYS.ADMIN_BROADCASTS, [])
   );
 
   const [acknowledgedBroadcastIds, setAcknowledgedBroadcastIds] = useState<string[]>(() =>
@@ -1170,27 +1278,27 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [acknowledgedBroadcastIds]);
 
   const [coordinatorServices, setCoordinatorServices] = useState<CoordinatorServiceItem[]>(() =>
-    StorageService.get<CoordinatorServiceItem[]>(STORAGE_KEYS.COORDINATOR_SERVICES, INITIAL_COORDINATOR_SERVICES)
+    StorageService.get<CoordinatorServiceItem[]>(STORAGE_KEYS.COORDINATOR_SERVICES, [])
   );
 
   const [coordinators, setCoordinators] = useState<Coordinator[]>(() =>
-    StorageService.get<Coordinator[]>(STORAGE_KEYS.COORDINATORS, INITIAL_COORDINATORS)
+    StorageService.get<Coordinator[]>(STORAGE_KEYS.COORDINATORS, [])
   );
 
   const [expenses, setExpenses] = useState<PropertyExpense[]>(() =>
-    StorageService.get<PropertyExpense[]>(STORAGE_KEYS.EXPENSES, INITIAL_EXPENSES)
+    StorageService.get<PropertyExpense[]>(STORAGE_KEYS.EXPENSES, [])
   );
 
   const [guardTasks, setGuardTasks] = useState<GuardDailyTask[]>(() =>
-    StorageService.get<GuardDailyTask[]>(STORAGE_KEYS.GUARD_TASKS, INITIAL_GUARD_TASKS)
+    StorageService.get<GuardDailyTask[]>(STORAGE_KEYS.GUARD_TASKS, [])
   );
 
   const [guardTaskTemplates, setGuardTaskTemplates] = useState<GuardTaskTemplate[]>(() =>
-    StorageService.get<GuardTaskTemplate[]>(STORAGE_KEYS.GUARD_TASK_TEMPLATES, INITIAL_GUARD_TASK_TEMPLATES)
+    StorageService.get<GuardTaskTemplate[]>(STORAGE_KEYS.GUARD_TASK_TEMPLATES, [])
   );
 
   const [specialAdminFeeBoxes, setSpecialAdminFeeBoxes] = useState<SpecialAdminFeeBox[]>(() =>
-    StorageService.get<SpecialAdminFeeBox[]>(STORAGE_KEYS.SPECIAL_ADMIN_FEE_BOXES, INITIAL_SPECIAL_ADMIN_FEE_BOXES)
+    StorageService.get<SpecialAdminFeeBox[]>(STORAGE_KEYS.SPECIAL_ADMIN_FEE_BOXES, [])
   );
 
   const [supervisorDateOverrides, setSupervisorDateOverrides] = useState<Record<string, SupervisorDateOverride>>(() =>
@@ -1363,6 +1471,36 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const firestoreSyncStateRef = React.useRef(createFirestoreSyncState());
   const bookingsRef = React.useRef<Booking[]>(bookings);
   bookingsRef.current = bookings;
+
+  // مزامنة فورية: أي حجز جديد أو معدّل أو ملغي يُرسل إلى ملف Google Sheet
+  const sheetSigsRef = React.useRef<Map<string, string> | null>(null);
+  const sheetTimerRef = React.useRef<any>(null);
+  const sheetPendingRef = React.useRef<Map<string, Record<string, string | number>>>(new Map());
+  React.useEffect(() => {
+    const next = new Map<string, string>();
+    const changed: Record<string, string | number>[] = [];
+    bookings.forEach((b) => {
+      const row = bookingToSheetRow(b);
+      const sig = JSON.stringify(row);
+      next.set(String(b.id), sig);
+      if (sheetSigsRef.current && sheetSigsRef.current.get(String(b.id)) !== sig) changed.push(row);
+    });
+    sheetSigsRef.current = next;
+    if (!changed.length) return;
+    changed.forEach((r) => sheetPendingRef.current.set(String(r['رقم الحجز']), r));
+    if (sheetTimerRef.current) clearTimeout(sheetTimerRef.current);
+    sheetTimerRef.current = setTimeout(() => {
+      const rows = Array.from(sheetPendingRef.current.values());
+      sheetPendingRef.current.clear();
+      postBookingRowsToSheet(rows);
+    }, 1500);
+  }, [bookings]);
+  // لإرسال كل الحجوزات الحالية دفعة واحدة: window.__syncAllBookingsToSheet()
+  (window as any).__syncAllBookingsToSheet = () => {
+    const rows = bookingsRef.current.map(bookingToSheetRow);
+    for (let i = 0; i < rows.length; i += 25) postBookingRowsToSheet(rows.slice(i, i + 25));
+    return rows.length;
+  };
   const propertiesRef = React.useRef<Property[]>(properties);
   propertiesRef.current = properties;
   // الأقسام التي يغطيها الحجز/الإغلاق «الكامل» للعقار (أي وحدة بقسمين فأكثر، لا الترف وحمران فقط)
@@ -1546,10 +1684,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         notifications: notificationsRef.current,
         coordinatorServices: coordinatorServicesRef.current,
         expenses: expensesRef.current,
-        messageTemplates: messageTemplatesRef.current,
+        // الافتراضيات لا تُكتب في Firestore؛ تُرسل فقط إن عُدّلت وحُفظت
+        messageTemplates:
+          sameAsDefault(messageTemplatesRef.current, INITIAL_TEMPLATES) ? undefined : messageTemplatesRef.current,
         activityLogs: activityLogsRef.current,
-        kayanItems: kayanItemsRef.current,
-        kayanSettings: kayanSettingsRef.current,
+        kayanItems:
+          sameAsDefault(kayanItemsRef.current, INITIAL_KAYAN_ITEMS) ? undefined : kayanItemsRef.current,
+        kayanSettings:
+          sameAsDefault(kayanSettingsRef.current, KAYAN_DEFAULT_SETTINGS) ? undefined : kayanSettingsRef.current,
         kayanOrders: kayanOrdersRef.current,
       },
       firestoreSyncStateRef.current
@@ -1832,7 +1974,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // 9. User accounts (with pending-mutation protection, live role sync & merge safety)
       if (!isSliceBusy('userAccounts') && Array.isArray(storeData.userAccounts) && storeData.userAccounts.length > 0) {
-        const FAKE_MOCK_IDS = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'admin']);
+        const FAKE_MOCK_IDS = new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'admin', 'guard', 'g1', 'c1', 'c2', 'c3']);
         const FAKE_EMAILS = new Set([
           'admin.amasa@gmail.com',
           'ahmed.shammari@gmail.com',
@@ -1840,6 +1982,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           'mohammed.gh@gmail.com',
           'reem.q@gmail.com',
           'noura.dossari@gmail.com',
+          'guard.amasa@gmail.com',
+          'guard2@amasa.app',
+          'guard3@amasa.app',
+          'guard4@amasa.app',
+          'mona.harbi@gmail.com',
+          'lama.subaie@gmail.com',
+          'shahad.tamimi@gmail.com',
         ]);
         const cleanedAccounts = storeData.userAccounts.filter(
           (a) =>
@@ -1865,7 +2014,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           shouldPushMerged = true;
         }
 
-        // Always keep newly approved/added accounts until Firebase confirms them
+        // Always keep newly approved/added accounts in current session until Firebase confirms them
         pendingProtectedAccountEmailsRef.current.forEach((pendingAcc, pendingEmail) => {
           if (!seenEmails.has(pendingEmail) && !recentlyDeletedAccountIdsRef.current.has(pendingAcc.id)) {
             mergedList.push(pendingAcc);
@@ -1874,77 +2023,148 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
         });
 
-        // On initial sync, preserve any valid local authorized accounts not present in Firestore yet
-        if (isInitial && prevList.length > 0 && isCurrentUserAdmin(prevList)) {
-          prevList.forEach((localAcc) => {
-            const em = (localAcc.email || '').trim().toLowerCase();
-            if (
-              em &&
-              !seenEmails.has(em) &&
-              !FAKE_MOCK_IDS.has(localAcc.id) &&
-              !FAKE_EMAILS.has(em) &&
-              !recentlyDeletedAccountIdsRef.current.has(localAcc.id)
-            ) {
-              mergedList.push(localAcc);
-              seenEmails.add(em);
-              shouldPushMerged = true;
-            }
-          });
-        }
+        // Reconcile against active staff whenever staff slices are available in this batch or hydrated state
+        const activeMarketersNow = Array.isArray(storeData.marketers)
+          ? storeData.marketers.filter((m) => m && !new Set(['m1', 'm2', 'm3', 'm4', 'm5']).has(m.id))
+          : marketersRef.current;
+        const activeCoordsNow = Array.isArray(storeData.coordinators)
+          ? storeData.coordinators
+          : coordinatorsRef.current;
+        const activeGuardsNow = Array.isArray(storeData.guardsList) && storeData.guardsList.length > 0
+          ? storeData.guardsList
+          : guardsListRef.current;
 
-        const json = JSON.stringify(mergedList);
+        const isAdminViewer = isCurrentUserAdmin(mergedList);
+        const reconciled = isAdminViewer && (Array.isArray(storeData.marketers) || Array.isArray(storeData.coordinators) || Array.isArray(storeData.guardsList))
+          ? reconcileUserAccountsWithStaff(mergedList, {
+              marketers: activeMarketersNow,
+              coordinators: activeCoordsNow,
+              guardsList: activeGuardsNow,
+            })
+          : { accounts: mergedList, removedEmails: [] as string[], changed: false };
+
+        const finalList = reconciled.accounts;
+        const json = JSON.stringify(finalList);
         if (json !== lastSyncedJsonRef.current.userAccounts) {
           lastSyncedJsonRef.current.userAccounts = json;
-          userAccountsRef.current = mergedList;
-          setUserAccounts(mergedList);
-          StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, mergedList);
+          userAccountsRef.current = finalList;
+          setUserAccounts(finalList);
+          StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, finalList);
         }
 
-        if (shouldPushMerged && isCurrentUserAdmin(mergedList)) {
-          void pushSliceNow({ userAccounts: mergedList });
+        if ((shouldPushMerged || reconciled.changed) && isCurrentUserAdmin(finalList)) {
+          void syncAuthorizedUsersToFirestore(finalList, firestoreSyncStateRef.current, {
+            pruneOrphans: reconciled.removedEmails.length > 0,
+          });
         }
       }
 
-      // Always reconcile active signed-in user's role & staff profile when accounts or staff lists hydrate/update
+      // Always reconcile active signed-in user's role & active app user profile; revoke immediately if removed or unlinked
       if (
+        !isDemoMode &&
         !simulationRef.current.isSimulating &&
         (storeData.userAccounts || storeData.marketers || storeData.coordinators || storeData.guardsList)
       ) {
         const activeEmail = auth.currentUser?.email?.trim().toLowerCase();
-        if (activeEmail) {
+        if (activeEmail && activeEmail !== OWNER_EMAIL) {
           const myAcc = userAccountsRef.current.find((a) => a.email.trim().toLowerCase() === activeEmail);
+          const staffCheck = myAcc
+            ? isAccountLinkedToActiveStaff(myAcc, {
+                marketers: marketersRef.current,
+                coordinators: coordinatorsRef.current,
+                guardsList: guardsListRef.current,
+              })
+            : { linked: false };
+
+          if (!myAcc) {
+            hasCompletedInitialSyncRef.current = false;
+            activeAuthUidRef.current = null;
+            pendingProtectedAccountEmailsRef.current.clear();
+            setIsInitialHydrating(false);
+            setAuthErrorMessage('تمت إزالة صلاحية هذا الحساب أو إلغاء ربطه بمستخدم نشط من الإدارة.');
+            notifySyncStatus('error', 'تمت إزالة صلاحية دخول هذا الحساب من الإدارة');
+            try {
+              localStorage.setItem(STORAGE_KEYS.AUTH, '0');
+              localStorage.removeItem('amasa_active_email');
+              localStorage.removeItem('amasa_google_user');
+              localStorage.removeItem('amasa_google_token');
+              StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, []);
+              StorageService.set(STORAGE_KEYS.MARKETER_ID, '');
+              StorageService.set(STORAGE_KEYS.COORDINATOR_ID, '');
+            } catch {}
+            setCurrentMarketerId('');
+            setCurrentCoordinatorId('');
+            setIsAuthenticated(false);
+            void googleLogout();
+            return;
+          }
+
+          if (hasCompletedInitialSyncRef.current && !staffCheck.linked) {
+            void (async () => {
+              const serverCheck = await verifyActiveAppUserInFirestore(myAcc);
+              if (auth.currentUser?.email?.trim().toLowerCase() !== activeEmail) return;
+              if (serverCheck.verified) {
+                if (myAcc.role === 'marketer' && serverCheck.matchedStaffId) {
+                  setCurrentMarketerId(serverCheck.matchedStaffId);
+                } else if (myAcc.role === 'coordinator' && serverCheck.matchedStaffId) {
+                  setCurrentCoordinatorId(serverCheck.matchedStaffId);
+                }
+                const refreshed = await hydrateFromFirestoreOnce(
+                  firestoreSyncStateRef.current,
+                  userAccountsRef.current
+                );
+                if (Object.keys(refreshed.storeData).length > 0) {
+                  applyRemoteStoreDataRef.current(refreshed.storeData, false, localWriteEpochRef.current);
+                }
+                return;
+              }
+              if (serverCheck.reason === 'not_linked') {
+                hasCompletedInitialSyncRef.current = false;
+                activeAuthUidRef.current = null;
+                pendingProtectedAccountEmailsRef.current.clear();
+                setIsInitialHydrating(false);
+                setAuthErrorMessage('تمت إزالة صلاحية هذا الحساب أو إلغاء ربطه بمستخدم نشط من الإدارة.');
+                notifySyncStatus('error', 'تمت إزالة صلاحية دخول هذا الحساب من الإدارة');
+                try {
+                  localStorage.setItem(STORAGE_KEYS.AUTH, '0');
+                  localStorage.removeItem('amasa_active_email');
+                  localStorage.removeItem('amasa_google_user');
+                  localStorage.removeItem('amasa_google_token');
+                  StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, []);
+                  StorageService.set(STORAGE_KEYS.MARKETER_ID, '');
+                  StorageService.set(STORAGE_KEYS.COORDINATOR_ID, '');
+                } catch {}
+                setCurrentMarketerId('');
+                setCurrentCoordinatorId('');
+                setIsAuthenticated(false);
+                void googleLogout();
+              }
+            })();
+          }
+
           if (myAcc) {
             if (userRoleRef.current !== myAcc.role) {
               setUserRole(myAcc.role);
             }
             if (myAcc.role === 'marketer') {
               const matchedM = marketersRef.current.find(
-                (m) =>
-                  m.id === myAcc.marketerId ||
-                  m.id === myAcc.id ||
-                  m.email?.trim().toLowerCase() === activeEmail
+                (m) => m.email?.trim().toLowerCase() === activeEmail
               );
-              const resolvedMId = myAcc.marketerId || matchedM?.id || myAcc.id;
+              const resolvedMId = matchedM?.id || myAcc.marketerId || myAcc.id;
               if (resolvedMId && currentMarketerIdRef.current !== resolvedMId) {
                 setCurrentMarketerId(resolvedMId);
               }
             } else if (myAcc.role === 'coordinator') {
               const matchedC = coordinatorsRef.current.find(
-                (c) =>
-                  c.id === myAcc.coordinatorId ||
-                  c.id === myAcc.id ||
-                  c.email?.trim().toLowerCase() === activeEmail
+                (c) => c.email?.trim().toLowerCase() === activeEmail
               );
-              const resolvedCId = myAcc.coordinatorId || matchedC?.id || myAcc.id;
+              const resolvedCId = matchedC?.id || myAcc.coordinatorId || myAcc.id;
               if (resolvedCId && currentCoordinatorIdRef.current !== resolvedCId) {
                 setCurrentCoordinatorId(resolvedCId);
               }
             } else if (myAcc.role === 'guard') {
               const mg = guardsListRef.current.find(
-                (g) =>
-                  g.id === myAcc.guardId ||
-                  g.id === myAcc.id ||
-                  g.email?.trim().toLowerCase() === activeEmail
+                (g) => g.email?.trim().toLowerCase() === activeEmail
               );
               if (mg && guardRef.current.id !== mg.id) setGuard(mg);
             }
@@ -2161,11 +2381,40 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     let isEffectActive = true;
     let unsubFirestore: (() => void) | null = null;
     setIsInitialHydrating(true);
-    const hydrationSafetyTimer = setTimeout(() => {
-      if (isEffectActive) {
-        setIsInitialHydrating(false);
+
+    const revokeUnauthorizedSession = (msg: string, signOutGoogle = true) => {
+      hasCompletedInitialSyncRef.current = false;
+      activeAuthUidRef.current = null;
+      firestoreSyncStateRef.current = createFirestoreSyncState();
+      pendingProtectedAccountEmailsRef.current.clear();
+      setIsInitialHydrating(false);
+      setAuthErrorMessage(msg);
+      notifySyncStatus('error', msg);
+      try {
+        localStorage.setItem(STORAGE_KEYS.AUTH, '0');
+        localStorage.removeItem('amasa_active_email');
+        localStorage.removeItem('amasa_google_user');
+        localStorage.removeItem('amasa_google_token');
+        localStorage.removeItem('amasa_simulation_state');
+        StorageService.set(STORAGE_KEYS.USER_ROLE, 'marketer');
+        StorageService.set(STORAGE_KEYS.MARKETER_ID, '');
+        StorageService.set(STORAGE_KEYS.COORDINATOR_ID, '');
+        StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, []);
+      } catch {}
+      setSimulation({
+        isSimulating: false,
+        role: 'marketer',
+        targetName: 'مستخدم',
+      });
+      setCurrentMarketerId('');
+      setCurrentCoordinatorId('');
+      setUserRole('marketer');
+      setIsAuthenticated(false);
+      if (signOutGoogle) {
+        void googleLogout();
       }
-    }, 4500);
+    };
+
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (unsubFirestore) {
         unsubFirestore();
@@ -2181,16 +2430,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
-        hasCompletedInitialSyncRef.current = false;
-        activeAuthUidRef.current = null;
-        firestoreSyncStateRef.current = createFirestoreSyncState();
-        pendingProtectedAccountEmailsRef.current.clear();
-        setIsInitialHydrating(false);
-        notifySyncStatus('offline', 'انتهت جلسة Google — يرجى إعادة تسجيل الدخول للمزامنة');
-        try {
-          localStorage.setItem(STORAGE_KEYS.AUTH, '0');
-        } catch {}
-        setIsAuthenticated(false);
+        revokeUnauthorizedSession('انتهت جلسة Google — يرجى تسجيل الدخول بحساب Google المضاف من الإدارة', Boolean(fbUser));
         return;
       }
 
@@ -2201,82 +2441,175 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         pendingProtectedAccountEmailsRef.current.clear();
       }
 
+      let verifiedAuthorizedForEntry = false;
       try {
+        const emailNorm = fbUser.email.trim().toLowerCase();
+        if (emailNorm === OWNER_EMAIL) {
+          verifiedAuthorizedForEntry = true;
+        } else {
+          const authLookup = await fetchAuthorizedUserStatusFromFirestore(emailNorm);
+          if (!isEffectActive) return;
+          if (authLookup.status === 'not_found' || !authLookup.account) {
+            revokeUnauthorizedSession(`عذراً، حساب Google (${emailNorm}) غير مضاف من الإدارة للدخول إلى التطبيق.`);
+            return;
+          }
+          if (authLookup.status === 'offline') {
+            revokeUnauthorizedSession('تعذر التحقق من صلاحية الحساب من خادم Firebase. تأكد من اتصالك بالإنترنت ثم أعد تسجيل الدخول.', false);
+            return;
+          }
+
+          const staffCheck = await verifyActiveAppUserInFirestore(authLookup.account);
+          if (!isEffectActive) return;
+          if (!staffCheck.verified) {
+            if (staffCheck.reason === 'offline') {
+              revokeUnauthorizedSession('تعذر التحقق من ربط الحساب بمستخدم نشط في Firebase. تحقق من الاتصال ثم أعد المحاولة.', false);
+            } else {
+              revokeUnauthorizedSession(`عذراً، الحساب (${emailNorm}) غير مرتبط بمستخدم نشط مسجل داخل التطبيق حالياً.`);
+            }
+            return;
+          }
+
+          verifiedAuthorizedForEntry = true;
+          const resolvedAccount: UserAccount = {
+            ...authLookup.account,
+            ...(authLookup.account.role === 'marketer' && staffCheck.matchedStaffId
+              ? { marketerId: staffCheck.matchedStaffId }
+              : {}),
+            ...(authLookup.account.role === 'coordinator' && staffCheck.matchedStaffId
+              ? { coordinatorId: staffCheck.matchedStaffId }
+              : {}),
+            ...(authLookup.account.role === 'guard' && staffCheck.matchedStaffId
+              ? { guardId: staffCheck.matchedStaffId }
+              : {}),
+          };
+
+          const mergedAccounts = userAccountsRef.current.some(
+            (a) => a.email.trim().toLowerCase() === emailNorm
+          )
+            ? userAccountsRef.current.map((a) =>
+                a.email.trim().toLowerCase() === emailNorm ? resolvedAccount : a
+              )
+            : [...userAccountsRef.current, resolvedAccount];
+          userAccountsRef.current = mergedAccounts;
+          setUserAccounts(mergedAccounts);
+          StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, mergedAccounts);
+          setUserRole(resolvedAccount.role);
+          if (resolvedAccount.role === 'marketer' && staffCheck.matchedStaffId) {
+            setCurrentMarketerId(staffCheck.matchedStaffId);
+          } else if (resolvedAccount.role === 'coordinator' && staffCheck.matchedStaffId) {
+            setCurrentCoordinatorId(staffCheck.matchedStaffId);
+          }
+        }
+
         await ensureFirestoreAdminBootstrap(userAccountsRef.current);
 
-        // 1. Hydrate existing data from Firestore BEFORE enabling outgoing pushes (protects remote records from stale defaults)
+        // 1. Hydrate existing data from Firestore BEFORE enabling outgoing pushes
         const { storeData, populatedCollections } = await hydrateFromFirestoreOnce(
           firestoreSyncStateRef.current,
           userAccountsRef.current
         );
         if (!isEffectActive) return;
 
+        // Clear stale cached staff/accounts on non-owner clients when remote collection is empty
+        if (emailNorm !== OWNER_EMAIL) {
+          if (!Array.isArray(storeData.marketers)) storeData.marketers = [];
+          if (!Array.isArray(storeData.coordinators)) storeData.coordinators = [];
+          if (!Array.isArray(storeData.guardsList)) storeData.guardsList = [];
+        }
+
         if (Object.keys(storeData).length > 0) {
           applyRemoteStoreDataRef.current(storeData, true, localWriteEpochRef.current);
         }
 
-        // 2. Seed any missing Firestore collections safely (only if empty remotely & user is admin/authorized)
-        const accountsNow = storeData.userAccounts || userAccountsRef.current;
+        // Reconcile and prune orphaned/unlinked authorizedUsers when admin hydrates staffMembers
+        let accountsNow = storeData.userAccounts || userAccountsRef.current;
         const isAdminNow = isCurrentUserAdmin(accountsNow);
+        if (isAdminNow && populatedCollections.has('staffMembers')) {
+          const activeStaffNow = {
+            marketers: storeData.marketers || marketersRef.current,
+            coordinators: storeData.coordinators || coordinatorsRef.current,
+            guardsList: storeData.guardsList || guardsListRef.current,
+          };
+          const rec = reconcileUserAccountsWithStaff(accountsNow, activeStaffNow);
+          const hasRemoteOrphans =
+            emailNorm === OWNER_EMAIL ||
+            rec.removedEmails.length > 0;
+          if (rec.changed) {
+            accountsNow = rec.accounts;
+            userAccountsRef.current = accountsNow;
+            setUserAccounts(accountsNow);
+            StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, accountsNow);
+            lastSyncedJsonRef.current.userAccounts = JSON.stringify(accountsNow);
+          }
+          if (hasRemoteOrphans) {
+            void syncAuthorizedUsersToFirestore(accountsNow, firestoreSyncStateRef.current, {
+              pruneOrphans: true,
+            });
+            if (rec.changed) {
+              void propagateAccessInBackground(accountsNow);
+            }
+          }
+        }
+
+        // Final non-owner gate check against hydrated staff lists before unlocking UI
+        if (emailNorm !== OWNER_EMAIL && populatedCollections.has('staffMembers')) {
+          const ownHydrated = accountsNow.find((a) => a.email.trim().toLowerCase() === emailNorm);
+          const ownLinked = ownHydrated
+            ? isAccountLinkedToActiveStaff(ownHydrated, {
+                marketers: marketersRef.current,
+                coordinators: coordinatorsRef.current,
+                guardsList: guardsListRef.current,
+              })
+            : { linked: false };
+          if (!ownHydrated || !ownLinked.linked) {
+            revokeUnauthorizedSession(`عذراً، الحساب (${emailNorm}) غير مسجل ضمن المستخدمين النشطين في التطبيق.`);
+            return;
+          }
+        }
+
+        // 2. لا يُرفع أي شيء من الحالة المحلية إلى القاعدة عند فراغ مجموعاتها. القاعدة السحابية هي المرجع الوحيد؛ الاستثناء الوحيد قائمة المصرح لهم (للدخول).
         if (isAdminNow && fbUser.email.trim().toLowerCase() !== OWNER_EMAIL) {
           await ensureFirestoreAdminBootstrap(accountsNow);
         }
         const seedBatch: Partial<StoreData> = {};
         if (isAdminNow && !populatedCollections.has('authorizedUsers')) seedBatch.userAccounts = accountsNow;
-        if (!populatedCollections.has('bookings') && isAdminNow) seedBatch.bookings = bookingsRef.current;
-        if (isAdminNow && !populatedCollections.has('properties')) seedBatch.properties = propertiesRef.current;
-        if (isAdminNow && !populatedCollections.has('adminFeeBoxes')) seedBatch.specialAdminFeeBoxes = specialAdminFeeBoxesRef.current;
-        if (isAdminNow && !populatedCollections.has('staffMembers')) {
-          seedBatch.marketers = marketersRef.current;
-          seedBatch.coordinators = coordinatorsRef.current;
-          seedBatch.guardsList = guardsListRef.current;
-        }
-        if (isAdminNow && !populatedCollections.has('guardTasks')) {
-          seedBatch.guardTasks = guardTasksRef.current;
-          seedBatch.guardTaskTemplates = guardTaskTemplatesRef.current;
-        }
-        if (isAdminNow && !populatedCollections.has('commissionRequests') && commissionRequestsRef.current.length > 0) {
-          seedBatch.commissionRequests = commissionRequestsRef.current;
-        }
-        if (isAdminNow && !populatedCollections.has('systemStates')) {
-          seedBatch.dateOverrides = dateOverridesRef.current;
-          seedBatch.supervisorDateOverrides = supervisorDateOverridesRef.current;
-          seedBatch.customSupervisorRates = customSupervisorRatesRef.current;
-          seedBatch.adminBroadcasts = adminBroadcastsRef.current;
-          seedBatch.notifications = notificationsRef.current;
-        }
-        if (isAdminNow && storeData.coordinatorServices === undefined) {
-          seedBatch.coordinatorServices = coordinatorServicesRef.current;
-        }
-        if (isAdminNow && storeData.expenses === undefined) {
-          seedBatch.expenses = expensesRef.current;
-        }
-        if (isAdminNow && storeData.messageTemplates === undefined) {
-          seedBatch.messageTemplates = messageTemplatesRef.current;
-        }
-        if (isAdminNow && storeData.activityLogs === undefined) {
-          seedBatch.activityLogs = activityLogsRef.current.slice(0, 80);
-        }
-        if (isAdminNow && storeData.kayanItems === undefined) {
-          seedBatch.kayanItems = kayanItemsRef.current;
-        }
-        if (isAdminNow && storeData.kayanSettings === undefined) {
-          seedBatch.kayanSettings = kayanSettingsRef.current;
-        }
-        if (isAdminNow && storeData.kayanOrders === undefined) {
-          seedBatch.kayanOrders = kayanOrdersRef.current.slice(0, 120);
+
+
+        // A failed (or offline-cache-only) first read is not an empty collection: never seed from device data then.
+        const failedReads = firestoreSyncStateRef.current.hydrationFailed;
+        const hydrationIncomplete = Boolean(failedReads && failedReads.size > 0);
+        if (failedReads && failedReads.size > 0) {
+          if (failedReads.has('authorizedUsers')) delete seedBatch.userAccounts;
+          if (failedReads.has('properties')) delete seedBatch.properties;
+          if (failedReads.has('adminFeeBoxes')) delete seedBatch.specialAdminFeeBoxes;
+          if (failedReads.has('staffMembers')) {
+            delete seedBatch.marketers;
+            delete seedBatch.coordinators;
+            delete seedBatch.guardsList;
+          }
+          if (failedReads.has('guardTasks')) {
+            delete seedBatch.guardTasks;
+            delete seedBatch.guardTaskTemplates;
+          }
+          if (failedReads.has('commissionRequests')) delete seedBatch.commissionRequests;
+          if (failedReads.has('systemStates')) {
+            delete seedBatch.dateOverrides;
+            delete seedBatch.supervisorDateOverrides;
+            delete seedBatch.customSupervisorRates;
+            delete seedBatch.adminBroadcasts;
+            delete seedBatch.notifications;
+          }
         }
 
         hasCompletedInitialSyncRef.current = true;
         if (!isEffectActive) return;
 
-        // Seed missing collections & propagate permissions in the background without blocking login entry
-        if (Object.keys(seedBatch).length > 0 || (isAdminNow && hasMissingAuthorizedEmailsInCache(accountsNow, firestoreSyncStateRef.current))) {
+        if (Object.keys(seedBatch).length > 0 || (isAdminNow && !hydrationIncomplete && hasMissingAuthorizedEmailsInCache(accountsNow, firestoreSyncStateRef.current))) {
           void (async () => {
             if (Object.keys(seedBatch).length > 0) {
               await mirrorBatchToFirestore(seedBatch);
             }
-            if (isAdminNow && hasMissingAuthorizedEmailsInCache(accountsNow, firestoreSyncStateRef.current)) {
+            if (isAdminNow && !hydrationIncomplete && hasMissingAuthorizedEmailsInCache(accountsNow, firestoreSyncStateRef.current)) {
               await propagateAccessInBackground(accountsNow);
             }
           })();
@@ -2288,9 +2621,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             applyRemoteStoreDataRef.current({ userAccounts: accounts }, false, localWriteEpochRef.current);
           },
           onOwnAccountUpdated: (ownAccount) => {
-            const emailNorm = ownAccount.email.trim().toLowerCase();
-            const merged = userAccountsRef.current.some((a) => a.email.trim().toLowerCase() === emailNorm)
-              ? userAccountsRef.current.map((a) => (a.email.trim().toLowerCase() === emailNorm ? ownAccount : a))
+            const ownEmailNorm = ownAccount.email.trim().toLowerCase();
+            const merged = userAccountsRef.current.some((a) => a.email.trim().toLowerCase() === ownEmailNorm)
+              ? userAccountsRef.current.map((a) => (a.email.trim().toLowerCase() === ownEmailNorm ? ownAccount : a))
               : [...userAccountsRef.current, ownAccount];
             userAccountsRef.current = merged;
             setUserAccounts(merged);
@@ -2302,29 +2635,84 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               }
               if (ownAccount.role === 'marketer') {
                 const matchedM = marketersRef.current.find(
-                  (m) =>
-                    m.id === ownAccount.marketerId ||
-                    m.id === ownAccount.id ||
-                    m.email?.trim().toLowerCase() === emailNorm
+                  (m) => m.email?.trim().toLowerCase() === ownEmailNorm
                 );
-                const resolvedMId = ownAccount.marketerId || matchedM?.id || ownAccount.id;
+                if (!matchedM && hasCompletedInitialSyncRef.current) {
+                  void (async () => {
+                    const serverCheck = await verifyActiveAppUserInFirestore(ownAccount);
+                    if (!isEffectActive || auth.currentUser?.email?.trim().toLowerCase() !== ownEmailNorm) return;
+                    if (serverCheck.verified) {
+                      const resolvedId = serverCheck.matchedStaffId || ownAccount.marketerId || ownAccount.id;
+                      if (resolvedId) setCurrentMarketerId(resolvedId);
+                      const refreshed = await hydrateFromFirestoreOnce(
+                        firestoreSyncStateRef.current,
+                        userAccountsRef.current
+                      );
+                      if (Object.keys(refreshed.storeData).length > 0 && isEffectActive) {
+                        applyRemoteStoreDataRef.current(refreshed.storeData, false, localWriteEpochRef.current);
+                      }
+                      return;
+                    }
+                    if (serverCheck.reason === 'not_linked') {
+                      revokeUnauthorizedSession('تم حذف أو تغيير بريد حساب المسوق من الإدارة.');
+                    }
+                  })();
+                  return;
+                }
+                const resolvedMId = matchedM?.id || ownAccount.marketerId || ownAccount.id;
                 if (resolvedMId) setCurrentMarketerId(resolvedMId);
               } else if (ownAccount.role === 'coordinator') {
                 const matchedC = coordinatorsRef.current.find(
-                  (c) =>
-                    c.id === ownAccount.coordinatorId ||
-                    c.id === ownAccount.id ||
-                    c.email?.trim().toLowerCase() === emailNorm
+                  (c) => c.email?.trim().toLowerCase() === ownEmailNorm
                 );
-                const resolvedCId = ownAccount.coordinatorId || matchedC?.id || ownAccount.id;
+                if (!matchedC && hasCompletedInitialSyncRef.current) {
+                  void (async () => {
+                    const serverCheck = await verifyActiveAppUserInFirestore(ownAccount);
+                    if (!isEffectActive || auth.currentUser?.email?.trim().toLowerCase() !== ownEmailNorm) return;
+                    if (serverCheck.verified) {
+                      const resolvedId = serverCheck.matchedStaffId || ownAccount.coordinatorId || ownAccount.id;
+                      if (resolvedId) setCurrentCoordinatorId(resolvedId);
+                      const refreshed = await hydrateFromFirestoreOnce(
+                        firestoreSyncStateRef.current,
+                        userAccountsRef.current
+                      );
+                      if (Object.keys(refreshed.storeData).length > 0 && isEffectActive) {
+                        applyRemoteStoreDataRef.current(refreshed.storeData, false, localWriteEpochRef.current);
+                      }
+                      return;
+                    }
+                    if (serverCheck.reason === 'not_linked') {
+                      revokeUnauthorizedSession('تم حذف أو تغيير بريد حساب المنسقة من الإدارة.');
+                    }
+                  })();
+                  return;
+                }
+                const resolvedCId = matchedC?.id || ownAccount.coordinatorId || ownAccount.id;
                 if (resolvedCId) setCurrentCoordinatorId(resolvedCId);
               } else if (ownAccount.role === 'guard') {
                 const matchedG = guardsListRef.current.find(
-                  (g) =>
-                    g.id === ownAccount.guardId ||
-                    g.id === ownAccount.id ||
-                    g.email?.trim().toLowerCase() === emailNorm
+                  (g) => g.email?.trim().toLowerCase() === ownEmailNorm
                 );
+                if (!matchedG && hasCompletedInitialSyncRef.current) {
+                  void (async () => {
+                    const serverCheck = await verifyActiveAppUserInFirestore(ownAccount);
+                    if (!isEffectActive || auth.currentUser?.email?.trim().toLowerCase() !== ownEmailNorm) return;
+                    if (serverCheck.verified) {
+                      const refreshed = await hydrateFromFirestoreOnce(
+                        firestoreSyncStateRef.current,
+                        userAccountsRef.current
+                      );
+                      if (Object.keys(refreshed.storeData).length > 0 && isEffectActive) {
+                        applyRemoteStoreDataRef.current(refreshed.storeData, false, localWriteEpochRef.current);
+                      }
+                      return;
+                    }
+                    if (serverCheck.reason === 'not_linked') {
+                      revokeUnauthorizedSession('تم حذف أو تغيير بريد حساب الحارس من الإدارة.');
+                    }
+                  })();
+                  return;
+                }
                 if (matchedG) setGuard(matchedG);
               }
             }
@@ -2332,13 +2720,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           onOwnAccountRevoked: () => {
             const activeEmail = auth.currentUser?.email?.trim().toLowerCase();
             if (activeEmail && activeEmail !== OWNER_EMAIL && !simulationRef.current.isSimulating) {
-              hasCompletedInitialSyncRef.current = false;
-              notifySyncStatus('error', 'تمت إزالة صلاحية دخول هذا الحساب من الإدارة');
               triggerBrowserNotification('⛔ انتهت صلاحية الدخول', 'تمت إزالة هذا الحساب من قائمة المصرح لهم في AMASA.', 'system');
-              try {
-                localStorage.setItem(STORAGE_KEYS.AUTH, '0');
-              } catch {}
-              setIsAuthenticated(false);
+              revokeUnauthorizedSession('تمت إزالة صلاحية دخول هذا الحساب من الإدارة');
             }
           },
           onBookings: (remoteBookings) => {
@@ -2379,11 +2762,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           },
         });
       } catch (err) {
-        hasCompletedInitialSyncRef.current = true;
         console.warn('Firestore init/subscribe error:', err);
+        if (!verifiedAuthorizedForEntry) {
+          revokeUnauthorizedSession('تعذر التحقق من صلاحية الحساب من الخادم. يرجى إعادة المحاولة.', false);
+          return;
+        }
+        hasCompletedInitialSyncRef.current = true;
       } finally {
-        clearTimeout(hydrationSafetyTimer);
-        if (isEffectActive) {
+        if (isEffectActive && verifiedAuthorizedForEntry) {
           setIsInitialHydrating(false);
         }
       }
@@ -2391,7 +2777,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     return () => {
       isEffectActive = false;
-      clearTimeout(hydrationSafetyTimer);
       unsubAuth();
       if (unsubFirestore) unsubFirestore();
     };
@@ -2508,6 +2893,36 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     queueRealtimePush('notifications', notifications);
   }, [notifications, queueRealtimePush, isDemoMode]);
 
+  // حذف التنبيهات تلقائيًا بعد أسبوع من إرسالها (يُختم كل تنبيه بوقت إنشائه أول مرة يُرى فيها)
+  useEffect(() => {
+    const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+    const pruneOldNotifications = () => {
+      const now = Date.now();
+      setNotifications((prev) => {
+        let changed = false;
+        const next: AppNotification[] = [];
+        for (const n of prev) {
+          let item = n;
+          if (typeof item.createdAtMs !== 'number') {
+            // التنبيهات القديمة: نستخرج وقت الإنشاء من المعرّف (notif-<ms>) إن وُجد، وإلا نبدأ العدّ من الآن
+            const m = /(?:^|[^0-9])(1[5-9]\d{11})(?:[^0-9]|$)/.exec(item.id);
+            item = { ...item, createdAtMs: m ? Number(m[1]) : now };
+            changed = true;
+          }
+          if (now - (item.createdAtMs as number) > RETENTION_MS) {
+            changed = true;
+            continue;
+          }
+          next.push(item);
+        }
+        return changed ? next : prev;
+      });
+    };
+    pruneOldNotifications();
+    const timer = window.setInterval(pruneOldNotifications, 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [notifications]);
+
   useEffect(() => {
     StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, userAccounts);
     queueRealtimePush('userAccounts', userAccounts);
@@ -2555,16 +2970,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     StorageService.set(STORAGE_KEYS.TEMPLATES, messageTemplates);
+    // القوالب الافتراضية لا تُكتب في Firestore؛ تُحفظ فقط بعد تعديلها وحفظها من نافذة القوالب
+    if (sameAsDefault(messageTemplates, INITIAL_TEMPLATES)) return;
     queueRealtimePush('messageTemplates', messageTemplates);
   }, [messageTemplates, queueRealtimePush]);
 
   useEffect(() => {
     StorageService.set(STORAGE_KEYS.KAYAN_ITEMS, kayanItems);
+    if (sameAsDefault(kayanItems, INITIAL_KAYAN_ITEMS)) return;
     queueRealtimePush('kayanItems', kayanItems);
   }, [kayanItems, queueRealtimePush]);
 
   useEffect(() => {
     StorageService.set(STORAGE_KEYS.KAYAN_SETTINGS, kayanSettings);
+    if (sameAsDefault(kayanSettings, KAYAN_DEFAULT_SETTINGS)) return;
     queueRealtimePush('kayanSettings', kayanSettings);
   }, [kayanSettings, queueRealtimePush]);
 
@@ -2655,15 +3074,30 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const foundByEmail = marketers.find((m) => m.email?.trim().toLowerCase() === activeAuthEmail);
       if (foundByEmail) return foundByEmail;
     }
-    return marketers[0] || null;
-  }, [marketers, currentMarketerId]);
+    if (isAdmin || simulation.isSimulating || isDemoMode) {
+      return marketers[0] || null;
+    }
+    return null;
+  }, [marketers, currentMarketerId, isAdmin, simulation.isSimulating, isDemoMode]);
 
   const isSupervisor = !isAdmin && !isGuard && !isCoordinator && !!currentMarketer?.isSupervisor;
   const isRestrictedMarketer = !isAdmin && !isGuard && !isCoordinator && !!currentMarketer && !currentMarketer.isSupervisor;
 
   const currentCoordinator = useMemo(() => {
-    return coordinators.find((c) => c.id === currentCoordinatorId) || coordinators[0] || null;
-  }, [coordinators, currentCoordinatorId]);
+    if (currentCoordinatorId) {
+      const found = coordinators.find((c) => c.id === currentCoordinatorId);
+      if (found) return found;
+    }
+    const activeAuthEmail = (auth.currentUser?.email || (typeof window !== 'undefined' ? localStorage.getItem('amasa_active_email') : ''))?.trim().toLowerCase();
+    if (activeAuthEmail) {
+      const foundByEmail = coordinators.find((c) => c.email?.trim().toLowerCase() === activeAuthEmail);
+      if (foundByEmail) return foundByEmail;
+    }
+    if (isAdmin || simulation.isSimulating || isDemoMode) {
+      return coordinators[0] || null;
+    }
+    return null;
+  }, [coordinators, currentCoordinatorId, isAdmin, simulation.isSimulating, isDemoMode]);
 
   const activePermissions = useMemo<MarketerPermissions>(() => {
     if (isAdmin) {
@@ -2689,6 +3123,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         canViewRentalContract: true,
         canViewActivityLogs: true,
         canViewSupervisor: true,
+        canUseSupervisorBooking: true,
+        canUseAdminBooking: true,
         canManageMarketers: true,
         canManageCoordinators: true,
         canApprovePayouts: true,
@@ -2772,6 +3208,39 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
     }
     const mPerms = currentMarketer?.permissions;
+    // المشرف يعمل كالإدارة (كل الصفحات والعمليات) عدا منح الصلاحيات أو سحبها، وصفحته الخاصة محذوفة
+    if (currentMarketer?.isSupervisor) {
+      return {
+        canCreateBooking: true,
+        canEditPrices: true,
+        canViewAllBookings: true,
+        canBlockDates: true,
+        canViewCustomerContacts: true,
+        canExportReports: true,
+        canViewFinancials: true,
+        canCreateContract: true,
+        canEditDeposit: true,
+        canViewDashboard: true,
+        canViewGuardTasks: true,
+        canViewCalendar: true,
+        canViewBookings: true,
+        canViewProperties: true,
+        canViewMarketers: true,
+        canViewMore: true,
+        canViewKayanDetergents: true,
+        canManageTemplates: true,
+        canViewRentalContract: true,
+        canViewActivityLogs: true,
+        canViewSupervisor: false,
+        canUseSupervisorBooking: mPerms?.canUseSupervisorBooking !== false,
+        canUseAdminBooking: mPerms?.canUseAdminBooking !== false,
+        canManageMarketers: true,
+        canManageCoordinators: true,
+        canApprovePayouts: true,
+        canViewAdminFeesLedger: true,
+        canManageExpenses: true,
+      };
+    }
     return {
       canCreateBooking: mPerms?.canCreateBooking !== false,
       canEditPrices: !!mPerms?.canEditPrices,
@@ -2794,6 +3263,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       canViewRentalContract: !!mPerms?.canViewRentalContract,
       canViewActivityLogs: !!mPerms?.canViewActivityLogs,
       canViewSupervisor: !!currentMarketer?.isSupervisor && !!mPerms?.canViewSupervisor,
+      canUseSupervisorBooking: !!mPerms?.canUseSupervisorBooking,
+      canUseAdminBooking: !!mPerms?.canUseAdminBooking,
       canManageMarketers: !!mPerms?.canManageMarketers,
       canManageCoordinators: !!mPerms?.canManageCoordinators,
       canApprovePayouts: !!mPerms?.canApprovePayouts,
@@ -2807,6 +3278,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const canViewCalendar = isAdmin || !!activePermissions.canViewCalendar;
   const canViewBookings = isAdmin || !!activePermissions.canViewBookings;
   const canViewSupervisor = isAdmin || !!activePermissions.canViewSupervisor;
+  const canUseSupervisorBooking = isAdmin || !!activePermissions.canUseSupervisorBooking;
+  const canUseAdminBooking = isAdmin || !!activePermissions.canUseAdminBooking;
   const canViewProperties = isAdmin || !!activePermissions.canViewProperties;
   const canViewMarketers = isAdmin || !!activePermissions.canViewMarketers;
   const canViewMore = isAdmin || !!activePermissions.canViewMore;
@@ -2862,7 +3335,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     canViewMore,
   ]);
 
-  const currentUserAccount = useMemo(() => {
+  const currentUserAccount = useMemo<UserAccount>(() => {
     const activeAuthEmail = (
       auth.currentUser?.email ||
       (typeof window !== 'undefined' ? localStorage.getItem('amasa_active_email') : '') ||
@@ -2876,33 +3349,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         (activeAuthEmail
           ? userAccounts.find((a) => a.role === 'admin' && a.email.trim().toLowerCase() === activeAuthEmail)
           : undefined) ||
-        userAccounts.find((a) => a.role === 'admin' && a.email.trim().toLowerCase() === 'sakt2008@gmail.com') ||
-        userAccounts.find((a) => a.role === 'admin') ||
-        INITIAL_USER_ACCOUNTS[0]
+        (activeAuthEmail === OWNER_EMAIL || isDemoMode
+          ? userAccounts.find((a) => a.role === 'admin' && a.email.trim().toLowerCase() === OWNER_EMAIL) || INITIAL_USER_ACCOUNTS[0]
+          : { id: 'unverified-admin', role: 'admin', name: 'الإدارة', email: activeAuthEmail })
       );
     }
     if (isGuard) {
       return (
         userAccounts.find((a) => a.role === 'guard' && (a.guardId === activeGuard.id || a.id === activeGuard.id || (activeAuthEmail && a.email.trim().toLowerCase() === activeAuthEmail) || a.email === activeGuard.email)) ||
-        userAccounts.find((a) => a.role === 'guard') ||
-        INITIAL_USER_ACCOUNTS[1]
+        (isDemoMode
+          ? userAccounts.find((a) => a.role === 'guard') || DEMO_SAMPLE_USER_ACCOUNTS.find((a) => a.role === 'guard') || { id: activeGuard.id || 'guard', role: 'guard', name: activeGuard.name || 'حارس', email: activeAuthEmail || activeGuard.email || '' }
+          : { id: activeGuard.id || 'guard', role: 'guard', name: activeGuard.name || 'حارس', email: activeAuthEmail || activeGuard.email || '' })
       );
     }
     if (isCoordinator) {
       return (
         userAccounts.find((a) => a.role === 'coordinator' && (a.coordinatorId === currentCoordinatorId || a.id === currentCoordinatorId || (activeAuthEmail && a.email.trim().toLowerCase() === activeAuthEmail) || (currentCoordinator?.email && a.email.toLowerCase() === currentCoordinator.email.toLowerCase()))) ||
-        userAccounts.find((a) => a.role === 'coordinator') ||
-        INITIAL_USER_ACCOUNTS[0]
+        { id: currentCoordinatorId || 'coordinator', role: 'coordinator', name: currentCoordinator?.name || 'منسقة', email: activeAuthEmail || currentCoordinator?.email || '' }
       );
     }
     return (
       userAccounts.find((a) => a.marketerId === currentMarketerId) ||
       userAccounts.find((a) => a.id === currentMarketerId) ||
       (activeAuthEmail ? userAccounts.find((a) => a.email.trim().toLowerCase() === activeAuthEmail) : undefined) ||
-      userAccounts.find((a) => a.role === 'marketer') ||
-      INITIAL_USER_ACCOUNTS[0]
+      { id: currentMarketerId || 'marketer', role: 'marketer', name: currentMarketer?.name || 'مسوقة', email: activeAuthEmail || currentMarketer?.email || '' }
     );
-  }, [userAccounts, isAdmin, isGuard, isCoordinator, activeGuard.id, activeGuard.email, currentCoordinatorId, currentCoordinator?.email, currentMarketerId]);
+  }, [userAccounts, isAdmin, isGuard, isCoordinator, isDemoMode, activeGuard.id, activeGuard.name, activeGuard.email, currentCoordinatorId, currentCoordinator?.name, currentCoordinator?.email, currentMarketerId, currentMarketer?.name, currentMarketer?.email]);
 
   const selectedProperty = useMemo(() => {
     return properties.find((p) => p.id === selectedPropertyId) || properties[0];
@@ -3593,6 +4065,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const switchUser = useCallback(
     (role: UserRole, targetId?: string) => {
+      if (!isAdmin && !isDemoMode) return;
       setUserRole(role);
       if (role === 'marketer' && targetId) {
         setCurrentMarketerId(targetId);
@@ -3618,7 +4091,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `تم تسجيل الدخول بصلاحية: ${role === 'admin' ? 'الإدارة' : role === 'guard' ? 'الحارس' : role === 'coordinator' ? 'منسقة' : 'مسوق'}`
       );
     },
-    [guardsList, activeGuard.name, coordinators, marketers, logActivity]
+    [isAdmin, isDemoMode, guardsList, activeGuard.name, coordinators, marketers, logActivity]
   );
 
   const startSimulation = useCallback(
@@ -3817,11 +4290,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             return rest;
           })();
       const targetGuard = guardsList.find((g) => g.id === targetId) || guard;
+      const prevEmail = (targetGuard?.email || '').trim().toLowerCase();
+      const nextEmailNorm = safeData.email !== undefined ? safeData.email.trim().toLowerCase() : prevEmail;
+      const normalizedGuardData: Partial<Guard> =
+        safeData.email !== undefined ? { ...safeData, email: nextEmailNorm } : safeData;
 
       // Update current active guard if matches
       setGuard((prev) => {
         if (prev.id === targetId) {
-          const next = { ...prev, ...safeData };
+          const next = { ...prev, ...normalizedGuardData };
           StorageService.set(STORAGE_KEYS.GUARD, next);
           return next;
         }
@@ -3829,7 +4306,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
 
       // Update in guardsList
-      const nextGuards = guardsListRef.current.map((g) => (g.id === targetId ? { ...g, ...safeData } : g));
+      const nextGuards = guardsListRef.current.map((g) => (g.id === targetId ? { ...g, ...normalizedGuardData } : g));
       guardsListRef.current = nextGuards;
       setGuardsList(nextGuards);
       StorageService.set(STORAGE_KEYS.GUARDS_LIST, nextGuards);
@@ -3851,27 +4328,33 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       }
 
-      // Sync or create UserAccount for this guard so Google login works immediately in Firebase
-      const prevEmail = (targetGuard?.email || '').trim().toLowerCase();
-      const nextEmailNorm = safeData.email ? safeData.email.trim().toLowerCase() : prevEmail;
+      // Sync, create, or remove UserAccount when guard email changes or is cleared
       let matchedAny = false;
-      let nextAccounts = userAccountsRef.current.map((acc) => {
-        if (
+      const emailCleared = safeData.email !== undefined && !nextEmailNorm;
+      let nextAccounts = userAccountsRef.current.reduce<UserAccount[]>((accList, acc) => {
+        const isLinked =
           acc.id === targetId ||
           acc.guardId === targetId ||
-          (prevEmail && acc.email.trim().toLowerCase() === prevEmail)
-        ) {
-          matchedAny = true;
-          return {
-            ...acc,
-            name: safeData.name ?? acc.name,
-            email: nextEmailNorm || acc.email,
-            phone: safeData.phone ?? acc.phone,
-            updatedAt: new Date().toISOString(),
-          };
+          (prevEmail && acc.email.trim().toLowerCase() === prevEmail);
+        if (!isLinked) {
+          accList.push(acc);
+          return accList;
         }
-        return acc;
-      });
+        matchedAny = true;
+        if (emailCleared && acc.email.trim().toLowerCase() !== OWNER_EMAIL) {
+          recentlyDeletedAccountIdsRef.current.add(acc.id);
+          return accList;
+        }
+        accList.push({
+          ...acc,
+          name: safeData.name ?? acc.name,
+          email: nextEmailNorm || acc.email,
+          phone: safeData.phone ?? acc.phone,
+          updatedAt: new Date().toISOString(),
+        });
+        return accList;
+      }, []);
+
       if (!matchedAny && isAdmin && nextEmailNorm && nextEmailNorm.includes('@')) {
         const newAcc: UserAccount = {
           id: targetId,
@@ -3897,6 +4380,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
       void pushSliceNow({ guardsList: nextGuards, userAccounts: nextAccounts });
       if (safeData.email !== undefined) {
+        if (prevEmail && nextEmailNorm !== prevEmail) {
+          pendingProtectedAccountEmailsRef.current.delete(prevEmail);
+          void deleteAuthorizedUserFromFirestore(prevEmail, firestoreSyncStateRef.current);
+        }
         void propagateAccessInBackground(nextAccounts);
       }
 
@@ -4021,6 +4508,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (targetEmail) {
         void deleteAuthorizedUserFromFirestore(targetEmail, firestoreSyncStateRef.current);
       }
+      void propagateAccessInBackground(nextAccounts);
 
       // Clear deleted guard assignments from properties
       setProperties((prev) => {
@@ -4140,70 +4628,39 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   );
 
   const loginWithGmailAndPassword = useCallback(
-    (email: string, pass: string) => {
-      const target = email.trim().toLowerCase();
-      const account = userAccounts.find((u) => u.email.trim().toLowerCase() === target);
-      if (!account) {
-        return {
-          success: false,
-          message: 'البريد الإلكتروني غير مسجل في النظام. تأكد من إدخال بريد Gmail الصحيح.',
-        };
-      }
-      if (account.password && account.password !== pass) {
-        return {
-          success: false,
-          message: 'كلمة المرور غير صحيحة. يمكنك إنشاء كلمة سر جديدة أو استعادتها.',
-        };
-      }
-      setUserRole(account.role);
-      if (account.marketerId) {
-        setCurrentMarketerId(account.marketerId);
-      } else if (account.role === 'coordinator') {
-        const matchedCoord = coordinators.find(
-          (c) => c.id === account.coordinatorId || c.id === account.id || (c.email && c.email.toLowerCase() === target)
-        );
-        if (matchedCoord) setCurrentCoordinatorId(matchedCoord.id);
-      } else if (account.role === 'guard') {
-        const matchedGuard = guardsList.find(
-          (g) => g.id === account.guardId || g.id === account.id || (g.email && g.email.toLowerCase() === target)
-        );
-        if (matchedGuard) setGuard(matchedGuard);
-      }
-      setIsAuthenticated(true);
-      try {
-        localStorage.setItem(STORAGE_KEYS.AUTH, '1');
-      } catch {}
-      logActivity(
-        account.name,
-        account.role,
-        'تسجيل الدخول عبر Gmail',
-        `تم تسجيل الدخول بنجاح عبر بريد Gmail (${account.email}) بصلاحية: ${
-          account.role === 'admin' ? 'الإدارة' : account.role === 'guard' ? 'الحارس' : account.role === 'coordinator' ? 'منسقة' : 'مسوق'
-        }`
-      );
-      triggerBrowserNotification(
-        '👋 مرحباً بك في AMASA RESORT',
-        `تم تسجيل الدخول بنجاح بحساب (${account.name})`,
-        'system'
-      );
+    (_email: string, _pass: string) => {
       return {
-        success: true,
-        message: `مرحباً بك ${account.name}، تم تسجيل الدخول بنجاح!`,
+        success: false,
+        message: 'الدخول متاح حصراً عبر حساب Google الرسمي المضاف من الإدارة.',
       };
     },
-    [userAccounts, coordinators, guardsList, logActivity, triggerBrowserNotification]
+    []
   );
 
   const updateUserAccount = useCallback(
     (accountId: string, data: Partial<UserAccount>) => {
+      const prevAcc = userAccountsRef.current.find((acc) => acc.id === accountId);
+      const prevEmail = (prevAcc?.email || '').trim().toLowerCase();
+      const nextEmailNorm = data.email !== undefined ? data.email.trim().toLowerCase() : prevEmail;
       const nextAccounts = userAccountsRef.current.map((acc) =>
-        acc.id === accountId ? { ...acc, ...data, updatedAt: new Date().toISOString() } : acc
+        acc.id === accountId
+          ? {
+              ...acc,
+              ...data,
+              ...(data.email !== undefined ? { email: nextEmailNorm } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : acc
       );
       userAccountsRef.current = nextAccounts;
       setUserAccounts(nextAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
       void pushSliceNow({ userAccounts: nextAccounts });
       if (data.email !== undefined || data.role !== undefined) {
+        if (prevEmail && nextEmailNorm !== prevEmail) {
+          pendingProtectedAccountEmailsRef.current.delete(prevEmail);
+          void deleteAuthorizedUserFromFirestore(prevEmail, firestoreSyncStateRef.current);
+        }
         void propagateAccessInBackground(nextAccounts);
       }
     },
@@ -4214,7 +4671,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     async (email: string, displayName?: string, photoURL?: string) => {
       const emailNorm = email.trim().toLowerCase();
 
-      // 1. Validate Google-authenticated email format
+      // 1. Validate verified Firebase Google Authentication session matches email
       if (!emailNorm || !emailNorm.includes('@')) {
         return {
           success: false,
@@ -4222,42 +4679,90 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       }
 
-      let account = userAccountsRef.current.find((a) => a.email.trim().toLowerCase() === emailNorm);
-
-      // Always verify non-owner accounts directly against live Firestore server before authorizing
-      if (emailNorm !== 'sakt2008@gmail.com') {
-        const lookup = await fetchAuthorizedUserStatusFromFirestore(emailNorm);
-        if (lookup.status === 'found' && lookup.account) {
-          account = lookup.account;
-          const merged = [
-            ...userAccountsRef.current.filter((a) => a.email.trim().toLowerCase() !== emailNorm),
-            lookup.account,
-          ];
-          userAccountsRef.current = merged;
-          setUserAccounts(merged);
-          StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, merged);
-        } else if (lookup.status === 'not_found' && !pendingProtectedAccountEmailsRef.current.has(emailNorm)) {
-          // Server confirmed account is not authorized: purge any stale local entry instead of logging in and kicking out
-          if (account) {
-            const pruned = userAccountsRef.current.filter((a) => a.email.trim().toLowerCase() !== emailNorm);
-            userAccountsRef.current = pruned;
-            setUserAccounts(pruned);
-            StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, pruned);
-            account = undefined;
-          }
+      if (!isDemoMode) {
+        const fbUser = auth.currentUser;
+        if (
+          !fbUser ||
+          !fbUser.email ||
+          !fbUser.emailVerified ||
+          fbUser.email.trim().toLowerCase() !== emailNorm
+        ) {
+          void googleLogout();
+          return {
+            success: false,
+            message: 'يرجى إتمام تسجيل الدخول عبر حساب Google الرسمي أولاً.',
+          };
         }
       }
 
-      // Primary owner sakt2008@gmail.com is permanently authorized as admin
-      if (!account && emailNorm === 'sakt2008@gmail.com') {
+      let account: UserAccount | undefined;
+      let verifiedStaffId: string | undefined;
+
+      // 2. Non-owner accounts MUST be verified directly on Firestore server AND linked to an active app user
+      if (emailNorm !== OWNER_EMAIL) {
+        const lookup = await fetchAuthorizedUserStatusFromFirestore(emailNorm);
+        if (lookup.status === 'offline') {
+          return {
+            success: false,
+            message: 'تعذر التحقق من صلاحية الحساب من خادم Firebase. تأكد من اتصالك بالإنترنت ثم حاول مرة أخرى.',
+          };
+        }
+        if (lookup.status !== 'found' || !lookup.account) {
+          const pruned = userAccountsRef.current.filter((a) => a.email.trim().toLowerCase() !== emailNorm);
+          if (pruned.length !== userAccountsRef.current.length) {
+            userAccountsRef.current = pruned;
+            setUserAccounts(pruned);
+            StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, pruned);
+          }
+          void googleLogout();
+          return {
+            success: false,
+            message: `عذراً، حساب Google (${emailNorm}) غير مضاف في قائمة المصرح لهم من الإدارة. يرجى مراجعة إدارة AMASA RESORT لإضافتك أولاً.`,
+          };
+        }
+
+        const staffCheck = await verifyActiveAppUserInFirestore(lookup.account);
+        if (!staffCheck.verified) {
+          if (staffCheck.reason === 'offline') {
+            return {
+              success: false,
+              message: 'تعذر التحقق من ربط الحساب بمستخدم نشط في Firebase. تحقق من الاتصال ثم حاول مرة أخرى.',
+            };
+          }
+          void googleLogout();
+          return {
+            success: false,
+            message: `عذراً، حساب Google (${emailNorm}) غير موجود داخل التطبيق تحت اسم مستخدم نشط. يرجى مراجعة الإدارة لربط البريد باسم المستخدم.`,
+          };
+        }
+
+        verifiedStaffId = staffCheck.matchedStaffId;
         account = {
+          ...lookup.account,
+          ...(lookup.account.role === 'marketer' && verifiedStaffId ? { marketerId: verifiedStaffId } : {}),
+          ...(lookup.account.role === 'coordinator' && verifiedStaffId ? { coordinatorId: verifiedStaffId } : {}),
+          ...(lookup.account.role === 'guard' && verifiedStaffId ? { guardId: verifiedStaffId } : {}),
+        };
+        const merged = [
+          ...userAccountsRef.current.filter((a) => a.email.trim().toLowerCase() !== emailNorm),
+          account,
+        ];
+        userAccountsRef.current = merged;
+        setUserAccounts(merged);
+        StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, merged);
+      } else {
+        // Primary owner sakt2008@gmail.com is permanently authorized as admin
+        account = userAccountsRef.current.find((a) => a.email.trim().toLowerCase() === OWNER_EMAIL) || {
           id: 'admin-owner',
           role: 'admin',
-          name: displayName || 'المالك (الإدارة العامة)',
-          email: 'sakt2008@gmail.com',
+          name: displayName || 'الإدارة',
+          email: OWNER_EMAIL,
           avatar: photoURL,
         };
-        const nextAccounts = [account!, ...userAccountsRef.current.filter((a) => a.email.toLowerCase() !== 'sakt2008@gmail.com')];
+        const nextAccounts = [
+          account,
+          ...userAccountsRef.current.filter((a) => a.email.toLowerCase() !== OWNER_EMAIL),
+        ];
         userAccountsRef.current = nextAccounts;
         setUserAccounts(nextAccounts);
         StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
@@ -4266,12 +4771,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       if (!account) {
+        void googleLogout();
         return {
           success: false,
-          message: `عذراً، حساب Google (${email}) غير مضاف في قائمة المصرح لهم بالدخول. يرجى مراجعة إدارة AMASA RESORT لإضافتك أولاً.`,
+          message: `عذراً، حساب Google (${emailNorm}) غير مضاف في قائمة المصرح لهم بالدخول.`,
         };
       }
 
+      setAuthErrorMessage(null);
       // Clear any previous simulation state and bind exact active role & staff profile
       setSimulation({
         isSimulating: false,
@@ -4283,24 +4790,27 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (account.role === 'marketer') {
         const matchedM = marketersRef.current.find(
           (m) =>
+            m.id === verifiedStaffId ||
             m.id === account!.marketerId ||
             m.id === account!.id ||
             (m.email && m.email.trim().toLowerCase() === emailNorm)
         );
-        setCurrentMarketerId(account.marketerId || matchedM?.id || account.id);
+        setCurrentMarketerId(verifiedStaffId || account.marketerId || matchedM?.id || account.id);
         setCurrentCoordinatorId('');
       } else if (account.role === 'coordinator') {
         const matchedCoord = coordinatorsRef.current.find(
           (c) =>
+            c.id === verifiedStaffId ||
             c.id === account!.coordinatorId ||
             c.id === account!.id ||
             (c.email && c.email.trim().toLowerCase() === emailNorm)
         );
-        setCurrentCoordinatorId(account.coordinatorId || matchedCoord?.id || account.id);
+        setCurrentCoordinatorId(verifiedStaffId || account.coordinatorId || matchedCoord?.id || account.id);
         setCurrentMarketerId('');
       } else if (account.role === 'guard') {
         const matchedGuard = guardsListRef.current.find(
           (g) =>
+            g.id === verifiedStaffId ||
             g.id === account!.guardId ||
             g.id === account!.id ||
             (g.email && g.email.trim().toLowerCase() === emailNorm)
@@ -4322,7 +4832,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } catch {}
       setIsAuthModalOpen(false);
       if (isAuthenticatedRef.current) {
-        // Switching accounts while already inside the app: re-run sync effect cleanly without locking the screen if UID stayed the same
         setAuthSessionEpoch((prev) => prev + 1);
       } else {
         if (!isDemoMode) {
@@ -4415,24 +4924,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     firestoreSyncStateRef.current = createFirestoreSyncState();
     pendingProtectedAccountEmailsRef.current.clear();
     setIsInitialHydrating(false);
+    setAuthErrorMessage(null);
     try {
       localStorage.setItem(STORAGE_KEYS.AUTH, '0');
       localStorage.removeItem('amasa_google_user');
       localStorage.removeItem('amasa_google_token');
       localStorage.removeItem('amasa_active_email');
       localStorage.removeItem('amasa_simulation_state');
+      StorageService.set(STORAGE_KEYS.USER_ROLE, 'marketer');
+      StorageService.set(STORAGE_KEYS.MARKETER_ID, '');
+      StorageService.set(STORAGE_KEYS.COORDINATOR_ID, '');
+      StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, []);
     } catch {}
     setSimulation({
       isSimulating: false,
-      role: 'admin',
-      targetName: 'الإدارة (المدير العام)',
+      role: 'marketer',
+      targetName: 'مستخدم',
     });
     setCurrentMarketerId('');
     setCurrentCoordinatorId('');
     setIsAuthenticated(false);
-    setUserRole('admin');
+    setUserRole('marketer');
     setIsAuthModalOpen(false);
-    logActivity('المستخدم', 'admin', 'تسجيل الخروج', 'تم تسجيل الخروج الرسمي وإقفال الجلسة بنجاح');
+    logActivity('المستخدم', 'marketer', 'تسجيل الخروج', 'تم تسجيل الخروج الرسمي وإقفال الجلسة بنجاح');
   }, [logActivity]);
 
   const openAuthModal = useCallback((mode: AuthModalMode = 'quick_select') => {
@@ -4501,28 +5015,53 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const updateProperty = useCallback(
     (id: string, data: Partial<Property>) => {
-      const targetName = data.name || properties.find((p) => p.id === id)?.name || id;
-      setProperties((prev) => {
-        const next = prev.map((p) => {
+      const targetName = data.name || propertiesRef.current.find((p) => p.id === id)?.name || id;
+      const sanitizedPatch: Partial<Property> = {
+        ...data,
+        ...(data.bankName !== undefined ? { bankName: data.bankName.trim() } : {}),
+        ...(data.accountHolder !== undefined ? { accountHolder: data.accountHolder.trim() } : {}),
+        ...(data.iban !== undefined ? { iban: data.iban.trim() } : {}),
+      };
+      const applyUpdate = (list: Property[]): Property[] =>
+        list.map((p) => {
           if (p.id !== id) return p;
-          const updatedSeasonal = data.seasonalPricing
-            ? data.seasonalPricing
-            : data.basePriceWeekday !== undefined || data.basePriceWeekend !== undefined
+          const updatedSeasonal = sanitizedPatch.seasonalPricing
+            ? sanitizedPatch.seasonalPricing
+            : sanitizedPatch.basePriceWeekday !== undefined || sanitizedPatch.basePriceWeekend !== undefined
             ? {
                 ...p.seasonalPricing,
-                weekday: data.basePriceWeekday ?? p.seasonalPricing.weekday,
-                weekend: data.basePriceWeekend ?? p.seasonalPricing.weekend,
+                weekday: sanitizedPatch.basePriceWeekday ?? p.seasonalPricing.weekday,
+                weekend: sanitizedPatch.basePriceWeekend ?? p.seasonalPricing.weekend,
               }
             : p.seasonalPricing;
+          const updatedBreakfastPricing =
+            sanitizedPatch.breakfastPricing !== undefined
+              ? sanitizedPatch.breakfastPricing
+              : sanitizedPatch.hasBreakfast !== undefined && p.breakfastPricing
+              ? { ...p.breakfastPricing, enabled: Boolean(sanitizedPatch.hasBreakfast) }
+              : p.breakfastPricing;
           return {
             ...p,
-            ...data,
+            ...sanitizedPatch,
             seasonalPricing: updatedSeasonal,
+            ...(updatedBreakfastPricing !== undefined ? { breakfastPricing: updatedBreakfastPricing } : {}),
           };
         });
+
+      localWriteEpochRef.current += 1;
+      const immediateNext = applyUpdate(propertiesRef.current);
+      propertiesRef.current = immediateNext;
+      StorageService.set(STORAGE_KEYS.PROPERTIES, immediateNext);
+
+      setProperties((prev) => {
+        const next = applyUpdate(prev);
+        propertiesRef.current = next;
         StorageService.set(STORAGE_KEYS.PROPERTIES, next);
         return next;
       });
+      if (hasCompletedInitialSyncRef.current) {
+        void pushSliceNow({ properties: immediateNext });
+      }
       logActivity(
         isAdmin ? 'الإدارة' : currentMarketer?.name || 'مسوق',
         userRole,
@@ -4546,14 +5085,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       triggerBrowserNotification('🏰 تحديث بيانات العقار', `تم حفظ التعديلات على العقار (${targetName}) بنجاح`, 'system');
     },
-    [isAdmin, currentMarketer?.name, userRole, properties, logActivity, triggerBrowserNotification]
+    [isAdmin, currentMarketer?.name, userRole, logActivity, triggerBrowserNotification, pushSliceNow]
   );
 
   const addProperty = useCallback(
     (propertyData: Partial<Property> & { name: string; basePriceWeekday: number }): Property => {
       const generatedId = propertyData.id || `prop-${Date.now()}`;
-      const randomCodeNum = Math.floor(10000 + Math.random() * 90000);
-      const generatedCode = propertyData.code || `#${randomCodeNum}`;
+      // الكود فريد لكل عقار: إن تكرر كود موجود يُولَّد كود جديد بدلاً منه
+      const takenCodes = new Set(propertiesRef.current.map((p) => (p.code || '').trim()));
+      let generatedCode = (propertyData.code || '').trim() || `#${Math.floor(10000 + Math.random() * 90000)}`;
+      for (let attempt = 0; takenCodes.has(generatedCode) && attempt < 50; attempt++) {
+        generatedCode = `#${Math.floor(10000 + Math.random() * 90000)}`;
+      }
       const weekdayPrice = Number(propertyData.basePriceWeekday) || 1000;
       const weekendPrice = Number(propertyData.basePriceWeekend) || Math.round(weekdayPrice * 1.35) || 1350;
 
@@ -4573,7 +5116,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         name: propertyData.name.trim(),
         code: generatedCode,
         subUnitsCount: propertyData.subUnitsCount || (propertyData.sections && propertyData.sections.length > 0 ? propertyData.sections.length : 1),
-        subtitle: propertyData.subtitle || `شاليه واستراحة ${propertyData.name.trim()} الراقية`,
+        subtitle: propertyData.subtitle || '',
         location: propertyData.location || 'الرياض',
         address: propertyData.address,
         googleMapsUrl: propertyData.googleMapsUrl,
@@ -4602,35 +5145,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         hasBreakfast: propertyData.hasBreakfast ?? false,
         hasCoordinatorServices: propertyData.hasCoordinatorServices ?? false,
         sections: propertyData.sections && propertyData.sections.length > 0 ? propertyData.sections : undefined,
-        capacity: Number(propertyData.capacity) || 20,
-        bedrooms: Number(propertyData.bedrooms) || 2,
-        bathrooms: Number(propertyData.bathrooms) || 2,
-        areaM2: Number(propertyData.areaM2) || 450,
-        poolType: propertyData.poolType || 'مسبح خارجي متطور مع شلال مائي',
-        coverImage: propertyData.coverImage || 'https://images.unsplash.com/photo-1580587771525-78b9dba3b914?auto=format&fit=crop&w=1200&q=80',
-        images: propertyData.images && propertyData.images.length > 0 ? propertyData.images : [
-          propertyData.coverImage || 'https://images.unsplash.com/photo-1580587771525-78b9dba3b914?auto=format&fit=crop&w=1200&q=80',
-          'https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=800&q=80',
-        ],
+        coverImage: propertyData.coverImage || '',
+        images: propertyData.images && propertyData.images.length > 0 ? propertyData.images : propertyData.coverImage ? [propertyData.coverImage] : [],
         videoUrls: resolvedVideoUrls,
         videoItems: resolvedVideoItems,
         driveUrl: propertyData.driveUrl,
-        features: propertyData.features && propertyData.features.length > 0 ? propertyData.features : [
-          'مجلس ضيافة ملكي فخم مجهز بالكامل',
-          'مسبح خاص مع جلسات خارجية ومسطحات خضراء',
-          'ركن شواء ومطبخ مجهز بكافة الاحتياجات',
-          'أجواء استجمام هادئة وخصوصية تامة للعائلة',
-        ],
+        features: propertyData.features && propertyData.features.length > 0 ? propertyData.features : [],
         contractTerms: propertyData.contractTerms && propertyData.contractTerms.length > 0 ? propertyData.contractTerms : [
           'يلتزم المستأجر بتسليم الاستراحة في الوقت المحدد للخروج.',
           'يُعاد مبلغ التأمين كاملاً عند التسليم سليمة خالية من أي أضرار.',
           'يتحمل المستأجر تكاليف أي أضرار تلحق بالاستراحة.',
           'العربون المدفوع غير قابل للاسترداد في حال إلغاء الحجز.',
         ],
-        iban: propertyData.iban || '',
+        iban: (propertyData.iban ?? '').trim(),
         ...(propertyData.bankQrImage ? { bankQrImage: propertyData.bankQrImage } : {}),
-        bankName: propertyData.bankName || 'مصرف الراجحي',
-        accountHolder: propertyData.accountHolder || propertyData.name,
+        bankName: (propertyData.bankName ?? 'مصرف الراجحي').trim() || 'مصرف الراجحي',
+        accountHolder: (propertyData.accountHolder ?? '').trim(),
         defaultDeposit: Number(propertyData.defaultDeposit) || 300,
         insuranceAmount: Number(propertyData.insuranceAmount) || 500,
         checkInTimeText: propertyData.checkInTimeText || 'الساعة ٥ م',
@@ -4646,8 +5176,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         mergedPropertyIds: propertyData.mergedPropertyIds,
       };
 
+      localWriteEpochRef.current += 1;
+      const immediateNext = [...propertiesRef.current, newProp];
+      propertiesRef.current = immediateNext;
+      StorageService.set(STORAGE_KEYS.PROPERTIES, immediateNext);
+
       setProperties((prev) => {
         const next = [...prev, newProp];
+        propertiesRef.current = next;
         StorageService.set(STORAGE_KEYS.PROPERTIES, next);
         return next;
       });
@@ -4685,13 +5221,42 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   );
 
   const deleteProperty = useCallback(
-    (propertyId: string) => {
+    (propertyId: string, options?: { cancelActiveBookings?: boolean }) => {
       const target = properties.find((p) => p.id === propertyId);
       if (!target) {
         return { success: false, message: 'العقار غير موجود في النظام' };
       }
       if (properties.length <= 1) {
         return { success: false, message: 'لا يمكن حذف العقار الوحيد المتبقي في النظام' };
+      }
+      {
+        // حماية: لا يُحذف عقار عليه حجوزات فعّالة أو قادمة (حتى لا تصبح الحجوزات يتيمة)
+        const today = new Date().toISOString().split('T')[0];
+        const active = bookings.filter(
+          (b) =>
+            b.propertyId === propertyId &&
+            b.status !== 'cancelled' &&
+            (b.status !== 'completed' || (b.checkOutDate || '') >= today) &&
+            (b.checkOutDate || '9999-12-31') >= today
+        );
+        if (active.length > 0 && !options?.cancelActiveBookings) {
+          return {
+            success: false,
+            blockedBookings: active.length,
+            message: `لا يمكن حذف (${target.name}): عليه ${active.length} حجز/طلب فعّال أو قادم. ألغِ الحجوزات أو انتظر انتهاءها، أو اختر «إلغاء الحجوزات وحذف العقار».`,
+          };
+        }
+        if (active.length > 0 && options?.cancelActiveBookings) {
+          // بطلب صريح من الإدارة: تُلغى الحجوزات الفعّالة لهذا العقار ثم يُحذف
+          const cancelIds = new Set(active.map((b) => b.id));
+          setBookings((prev) => prev.map((b) => (cancelIds.has(b.id) ? { ...b, status: 'cancelled' as Booking['status'] } : b)));
+          logActivity(
+            isAdmin ? 'الإدارة العامة' : currentMarketer?.name || 'مسوق',
+            userRole,
+            'إلغاء حجوزات عند حذف عقار',
+            `أُلغي ${active.length} حجز على (${target.name} - ${target.code}) تمهيداً لحذف العقار`
+          );
+        }
       }
 
       const nextProperties = properties
@@ -4767,7 +5332,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       return { success: true, message: `تم حذف العقار (${target.name}) بنجاح` };
     },
-    [properties, selectedPropertyId, isAdmin, currentMarketer?.name, userRole, logActivity, triggerBrowserNotification]
+    [properties, bookings, selectedPropertyId, isAdmin, currentMarketer?.name, userRole, logActivity, triggerBrowserNotification]
   );
 
   const updatePropertyGuard = useCallback(
@@ -5045,18 +5610,39 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const updatePropertySection = useCallback(
     (propertyId: string, sectionId: string, data: Partial<PropertySection>) => {
-      setProperties((prev) =>
-        prev.map((p) => {
+      const sanitizedData: Partial<PropertySection> = {
+        ...data,
+        ...(data.bankName !== undefined ? { bankName: data.bankName.trim() } : {}),
+        ...(data.accountHolder !== undefined ? { accountHolder: data.accountHolder.trim() } : {}),
+        ...(data.iban !== undefined ? { iban: data.iban.trim() } : {}),
+      };
+      const applySecUpdate = (list: Property[]): Property[] =>
+        list.map((p) => {
           if (p.id !== propertyId) return p;
           const nextSections = (p.sections || []).map((sec) =>
-            sec.id === sectionId ? { ...sec, ...data } : sec
+            sec.id === sectionId ? { ...sec, ...sanitizedData } : sec
           );
           return { ...p, sections: nextSections };
-        })
-      );
-      const propObj = properties.find((p) => p.id === propertyId);
+        });
+
+      const propObj = propertiesRef.current.find((p) => p.id === propertyId);
       const secObj = propObj?.sections?.find((s) => s.id === sectionId);
       const secName = secObj?.name || (sectionId === 'hamran-alma' ? 'وحدة الما' : sectionId === 'hamran-naya' ? 'وحدة نايا' : 'القسم');
+
+      localWriteEpochRef.current += 1;
+      const immediateNext = applySecUpdate(propertiesRef.current);
+      propertiesRef.current = immediateNext;
+      StorageService.set(STORAGE_KEYS.PROPERTIES, immediateNext);
+
+      setProperties((prev) => {
+        const next = applySecUpdate(prev);
+        propertiesRef.current = next;
+        StorageService.set(STORAGE_KEYS.PROPERTIES, next);
+        return next;
+      });
+      if (hasCompletedInitialSyncRef.current) {
+        void pushSliceNow({ properties: immediateNext });
+      }
       logActivity(
         isAdmin ? 'الإدارة' : currentMarketer?.name || 'مسوق',
         userRole,
@@ -5079,7 +5665,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ]);
       }
     },
-    [isAdmin, currentMarketer?.name, userRole, logActivity, properties]
+    [isAdmin, currentMarketer?.name, userRole, logActivity, pushSliceNow]
   );
 
   const duplicateProperty = useCallback(
@@ -5183,15 +5769,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         id: newSecId,
         name: newSecName,
         title: sectionData.title || newSecName,
-        subtitle: sectionData.subtitle || `مواصفات وتجهيزات ${newSecName}`,
+        subtitle: sectionData.subtitle || '',
         priceWeekday: Number(sectionData.priceWeekday) || Math.round((prop.basePriceWeekday || 1000) * 0.65),
         priceWeekend: Number(sectionData.priceWeekend) || Math.round((prop.basePriceWeekend || 1400) * 0.65),
-        capacity: Number(sectionData.capacity) || 15,
-        bedrooms: Number(sectionData.bedrooms) || 1,
-        bathrooms: Number(sectionData.bathrooms) || 1,
-        areaM2: Number(sectionData.areaM2) || 250,
-        poolType: sectionData.poolType || prop.poolType || 'مسبح خاص',
-        features: sectionData.features && sectionData.features.length > 0 ? [...sectionData.features] : ['مجلس ضيافة مستقل', 'جلسة خارجية خاصة'],
+        features: sectionData.features && sectionData.features.length > 0 ? [...sectionData.features] : [],
         images: sectionData.images && sectionData.images.length > 0 ? [...sectionData.images] : [...(prop.images || [])],
         coverImage: sectionData.coverImage || prop.coverImage,
         isAvailable: true,
@@ -5271,7 +5852,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!prop) return;
       const nextVal = !prop.hasBreakfast;
       setProperties((prev) => {
-        const next = prev.map((p) => (p.id === propertyId ? { ...p, hasBreakfast: nextVal } : p));
+        const next = prev.map((p) =>
+          p.id === propertyId
+            ? {
+                ...p,
+                hasBreakfast: nextVal,
+                ...(p.breakfastPricing
+                  ? { breakfastPricing: { ...p.breakfastPricing, enabled: nextVal } }
+                  : {}),
+              }
+            : p
+        );
         StorageService.set(STORAGE_KEYS.PROPERTIES, next);
         return next;
       });
@@ -5471,19 +6062,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setProperties((prev) =>
         prev.map((p) => {
           if (p.id !== propertyId) return p;
+          const preservedEnabled = Boolean(p.hasBreakfast);
           return {
             ...p,
             defaultBreakfastPrice: breakfastPricing.weekday,
-            breakfastPricing,
-            hasBreakfast: breakfastPricing.enabled,
+            breakfastPricing: { ...breakfastPricing, enabled: preservedEnabled },
           };
         })
       );
       logActivity(
         isAdmin ? 'الإدارة' : currentMarketer?.name || 'مسوق',
         userRole,
-        'تعديل وحفظ إعدادات وأسعار الإفطار للعقار',
-        `تم حفظ إعدادات وأسعار الإفطار لعقار ${propObj?.name || propertyId} (مفعل: ${breakfastPricing.enabled ? 'نعم' : 'لا'}، وسط الأسبوع: ${breakfastPricing.weekday}، الويكند: ${breakfastPricing.weekend}، الصيف: ${breakfastPricing.summer}، الأعياد: ${breakfastPricing.eid}، الإجازات المطولة: ${breakfastPricing.vacation} ر.س)`
+        'تعديل وحفظ أسعار الإفطار للعقار',
+        `تم حفظ أسعار الإفطار لعقار ${propObj?.name || propertyId} (وسط الأسبوع: ${breakfastPricing.weekday}، الويكند: ${breakfastPricing.weekend}، الصيف: ${breakfastPricing.summer}، الأعياد: ${breakfastPricing.eid}، الإجازات المطولة: ${breakfastPricing.vacation} ر.س)`
       );
     },
     [properties, isAdmin, currentMarketer?.name, userRole, logActivity]
@@ -5783,24 +6374,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       let nextAccounts = userAccountsRef.current;
       if (safeData.name !== undefined || safeData.phone !== undefined || safeData.email !== undefined) {
         const prevEmail = (targetCoord?.email || '').trim().toLowerCase();
+        const emailCleared = safeData.email !== undefined && !normalizedEmail;
         let matchedAny = false;
-        nextAccounts = userAccountsRef.current.map((acc) => {
-          if (
+        nextAccounts = userAccountsRef.current.reduce<UserAccount[]>((accList, acc) => {
+          const isLinked =
             acc.id === id ||
             acc.coordinatorId === id ||
-            (prevEmail && acc.email.trim().toLowerCase() === prevEmail)
-          ) {
-            matchedAny = true;
-            return {
-              ...acc,
-              name: safeData.name ?? acc.name,
-              phone: safeData.phone ?? acc.phone,
-              email: normalizedEmail || acc.email,
-              updatedAt: new Date().toISOString(),
-            };
+            (prevEmail && acc.email.trim().toLowerCase() === prevEmail);
+          if (!isLinked) {
+            accList.push(acc);
+            return accList;
           }
-          return acc;
-        });
+          matchedAny = true;
+          if (emailCleared && acc.email.trim().toLowerCase() !== OWNER_EMAIL) {
+            recentlyDeletedAccountIdsRef.current.add(acc.id);
+            return accList;
+          }
+          accList.push({
+            ...acc,
+            name: safeData.name ?? acc.name,
+            phone: safeData.phone ?? acc.phone,
+            email: normalizedEmail || acc.email,
+            updatedAt: new Date().toISOString(),
+          });
+          return accList;
+        }, []);
         if (!matchedAny && (isAdmin || canManageCoordinators) && normalizedEmail && normalizedEmail.includes('@')) {
           const newAcc: UserAccount = {
             id,
@@ -5827,6 +6425,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       void pushSliceNow({ coordinators: nextCoords, userAccounts: nextAccounts });
       if (safeData.email !== undefined) {
+        const prevEmailNorm = (targetCoord?.email || '').trim().toLowerCase();
+        if (prevEmailNorm && normalizedEmail !== prevEmailNorm) {
+          pendingProtectedAccountEmailsRef.current.delete(prevEmailNorm);
+          void deleteAuthorizedUserFromFirestore(prevEmailNorm, firestoreSyncStateRef.current);
+        }
         void propagateAccessInBackground(nextAccounts);
       }
 
@@ -5879,6 +6482,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (targetEmail) {
         void deleteAuthorizedUserFromFirestore(targetEmail, firestoreSyncStateRef.current);
       }
+      void propagateAccessInBackground(nextAccounts);
 
       logActivity(
         isAdmin ? 'الإدارة' : currentMarketer?.name || 'موظف',
@@ -6071,28 +6675,36 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       StorageService.set(STORAGE_KEYS.MARKETERS, nextMarketers);
 
       let matchedAny = false;
-      let nextAccounts = userAccountsRef.current.map((acc) => {
-        if (
+      const emailCleared = safeData.email !== undefined && !nextEmailNorm;
+      let nextAccounts = userAccountsRef.current.reduce<UserAccount[]>((accList, acc) => {
+        const isLinked =
           acc.id === id ||
           acc.marketerId === id ||
-          (prevEmail && acc.email.trim().toLowerCase() === prevEmail)
-        ) {
-          matchedAny = true;
-          return {
-            ...acc,
-            name: safeData.name ?? acc.name,
-            email: nextEmailNorm || acc.email,
-            phone: safeData.phone ?? acc.phone,
-            updatedAt: new Date().toISOString(),
-          };
+          (prevEmail && acc.email.trim().toLowerCase() === prevEmail);
+        if (!isLinked) {
+          accList.push(acc);
+          return accList;
         }
-        return acc;
-      });
+        matchedAny = true;
+        if (emailCleared && acc.email.trim().toLowerCase() !== OWNER_EMAIL) {
+          recentlyDeletedAccountIdsRef.current.add(acc.id);
+          return accList;
+        }
+        accList.push({
+          ...acc,
+          name: safeData.name ?? acc.name,
+          email: nextEmailNorm || acc.email,
+          phone: safeData.phone ?? acc.phone,
+          updatedAt: new Date().toISOString(),
+        });
+        return accList;
+      }, []);
       if (!matchedAny && (isAdmin || canManageMarketers) && nextEmailNorm && nextEmailNorm.includes('@')) {
         const newAcc: UserAccount = {
           id,
           role: 'marketer',
           marketerId: id,
+          isSupervisor: Boolean(targetMarketer?.isSupervisor),
           name: safeData.name || targetMarketer?.name || nextEmailNorm.split('@')[0],
           email: nextEmailNorm,
           phone: safeData.phone ?? targetMarketer?.phone,
@@ -6102,16 +6714,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (!nextAccounts.some((a) => a.email.trim().toLowerCase() === nextEmailNorm)) {
           nextAccounts = [...nextAccounts, newAcc];
           pendingProtectedAccountEmailsRef.current.set(nextEmailNorm, newAcc);
+          recentlyDeletedAccountIdsRef.current.delete(newAcc.id);
         }
       } else if (nextEmailNorm) {
         const syncedAcc = nextAccounts.find((a) => a.email.trim().toLowerCase() === nextEmailNorm);
-        if (syncedAcc) pendingProtectedAccountEmailsRef.current.set(nextEmailNorm, syncedAcc);
+        if (syncedAcc) {
+          pendingProtectedAccountEmailsRef.current.set(nextEmailNorm, syncedAcc);
+          recentlyDeletedAccountIdsRef.current.delete(syncedAcc.id);
+        }
       }
       userAccountsRef.current = nextAccounts;
       setUserAccounts(nextAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
       void pushSliceNow({ marketers: nextMarketers, userAccounts: nextAccounts });
       if (safeData.email !== undefined) {
+        if (prevEmail && nextEmailNorm !== prevEmail) {
+          pendingProtectedAccountEmailsRef.current.delete(prevEmail);
+          void deleteAuthorizedUserFromFirestore(prevEmail, firestoreSyncStateRef.current);
+        }
         void propagateAccessInBackground(nextAccounts);
       }
 
@@ -6196,26 +6816,79 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         },
       };
 
-      const nextMarketers = [...marketersRef.current, newMarketer];
+      const existingMarketer = emailNorm
+        ? marketersRef.current.find((m) => m.email?.trim().toLowerCase() === emailNorm)
+        : undefined;
+
+      const resolvedMarketer: Marketer = existingMarketer
+        ? {
+            ...existingMarketer,
+            name: data.name || existingMarketer.name,
+            email: emailNorm,
+            phone: data.phone || existingMarketer.phone,
+            bankAccount: data.bankAccount ?? existingMarketer.bankAccount,
+            bankName: data.bankName || existingMarketer.bankName,
+            nationalId: data.nationalId ?? existingMarketer.nationalId,
+            falLicenseNumber: data.falLicenseNumber ?? existingMarketer.falLicenseNumber,
+            isSupervisor: false,
+            permissions: {
+              ...existingMarketer.permissions,
+              canViewSupervisor: false,
+              canViewDashboard: existingMarketer.permissions?.canViewDashboard !== false,
+              canViewBookings: existingMarketer.permissions?.canViewBookings !== false,
+              canViewMore: existingMarketer.permissions?.canViewMore !== false,
+            },
+          }
+        : newMarketer;
+
+      const nextMarketers = existingMarketer
+        ? marketersRef.current.map((m) => (m.id === existingMarketer.id ? resolvedMarketer : m))
+        : [...marketersRef.current, resolvedMarketer];
       marketersRef.current = nextMarketers;
       setMarketers(nextMarketers);
       StorageService.set(STORAGE_KEYS.MARKETERS, nextMarketers);
 
-      const newAccount: UserAccount = {
-        id: newMarketer.id,
-        role: 'marketer',
-        marketerId: newMarketer.id,
-        name: data.name,
-        email: emailNorm,
-        password: '123',
-        phone: data.phone,
-        avatar: newMarketer.avatar,
-        createdAt: new Date().toISOString(),
-      };
-      const nextAccounts = userAccountsRef.current.some((a) => a.email.trim().toLowerCase() === emailNorm)
-        ? userAccountsRef.current
-        : [...userAccountsRef.current, newAccount];
-      pendingProtectedAccountEmailsRef.current.set(emailNorm, newAccount);
+      const existingAcc = userAccountsRef.current.find((a) => a.email.trim().toLowerCase() === emailNorm);
+      let resolvedAccount: UserAccount;
+      let nextAccounts: UserAccount[];
+      if (existingAcc) {
+        if (emailNorm === OWNER_EMAIL) {
+          resolvedAccount = existingAcc;
+          nextAccounts = userAccountsRef.current;
+        } else {
+          const { coordinatorId: _c, guardId: _g, ...accRest } = existingAcc;
+          resolvedAccount = {
+            ...accRest,
+            role: 'marketer',
+            marketerId: resolvedMarketer.id,
+            isSupervisor: false,
+            name: resolvedMarketer.name,
+            email: emailNorm,
+            phone: resolvedMarketer.phone,
+            updatedAt: new Date().toISOString(),
+          };
+          nextAccounts = userAccountsRef.current.map((a) =>
+            a.id === existingAcc.id ? resolvedAccount : a
+          );
+        }
+      } else {
+        resolvedAccount = {
+          id: resolvedMarketer.id,
+          role: 'marketer',
+          marketerId: resolvedMarketer.id,
+          isSupervisor: false,
+          name: resolvedMarketer.name,
+          email: emailNorm,
+          password: '123',
+          phone: resolvedMarketer.phone,
+          avatar: resolvedMarketer.avatar,
+          createdAt: new Date().toISOString(),
+        };
+        nextAccounts = [...userAccountsRef.current, resolvedAccount];
+      }
+      recentlyDeletedAccountIdsRef.current.delete(resolvedMarketer.id);
+      recentlyDeletedAccountIdsRef.current.delete(resolvedAccount.id);
+      pendingProtectedAccountEmailsRef.current.set(emailNorm, resolvedAccount);
       userAccountsRef.current = nextAccounts;
       setUserAccounts(nextAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
@@ -6284,20 +6957,92 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!isAdmin) {
         return { success: false, message: 'هذه العملية مخصصة للإدارة العامة فقط.' };
       }
-      const acc = userAccountsRef.current.find((a) => a.marketerId === marketerId || a.id === marketerId);
       const marketerObj = marketersRef.current.find((m) => m.id === marketerId);
-      if (!acc || !marketerObj) {
-        return { success: false, message: 'لم يتم العثور على حساب هذا المسوق.' };
+      if (!marketerObj) {
+        return { success: false, message: 'لم يتم العثور على المسوق.' };
       }
-      if (acc.role === newRole) {
-        return { success: true, message: newRole === 'admin' ? 'الحساب إدارة بالفعل.' : 'الحساب مسوق بالفعل.' };
+      const marketerEmailNorm = (marketerObj.email || '').trim().toLowerCase();
+      if (newRole !== 'admin' && marketerEmailNorm === OWNER_EMAIL) {
+        return { success: false, message: 'لا يمكن تغيير دور حساب المالك الأساسي للنظام.' };
       }
 
-      const nextAccounts = userAccountsRef.current.map((a) => (a.id === acc.id ? { ...a, role: newRole } : a));
+      const acc = userAccountsRef.current.find(
+        (a) =>
+          a.marketerId === marketerId ||
+          a.id === marketerId ||
+          (marketerEmailNorm && a.email.trim().toLowerCase() === marketerEmailNorm)
+      );
+      if (!acc && (!marketerEmailNorm || !marketerEmailNorm.includes('@'))) {
+        return { success: false, message: 'لم يتم العثور على بريد Google مسجل لهذا المسوق.' };
+      }
+
+      if (acc && acc.email.trim().toLowerCase() === OWNER_EMAIL && newRole !== 'admin') {
+        return { success: false, message: 'لا يمكن تغيير دور حساب المالك الأساسي للنظام.' };
+      }
+
+      const nextMarketers =
+        newRole === 'marketer'
+          ? marketersRef.current.map((m) =>
+              m.id === marketerId
+                ? {
+                    ...m,
+                    ...(marketerEmailNorm ? { email: marketerEmailNorm } : {}),
+                    isSupervisor: false,
+                    permissions: {
+                      ...m.permissions,
+                      canViewSupervisor: false,
+                      canViewDashboard: m.permissions?.canViewDashboard !== false,
+                      canViewBookings: m.permissions?.canViewBookings !== false,
+                      canViewMore: m.permissions?.canViewMore !== false,
+                    },
+                  }
+                : m
+            )
+          : marketersRef.current;
+      marketersRef.current = nextMarketers;
+      setMarketers(nextMarketers);
+      StorageService.set(STORAGE_KEYS.MARKETERS, nextMarketers);
+
+      const resolvedEmail = marketerEmailNorm || acc?.email.trim().toLowerCase() || '';
+      let updatedAcc: UserAccount;
+      let nextAccounts: UserAccount[];
+      if (acc) {
+        const { coordinatorId: _c, guardId: _g, ...accRest } = acc;
+        updatedAcc = {
+          ...accRest,
+          role: newRole,
+          marketerId: marketerObj.id,
+          name: marketerObj.name || acc.name,
+          email: resolvedEmail,
+          ...(newRole === 'marketer' ? { isSupervisor: false } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        nextAccounts = userAccountsRef.current.map((a) => (a.id === acc.id ? updatedAcc : a));
+      } else {
+        updatedAcc = {
+          id: marketerObj.id,
+          role: newRole,
+          marketerId: marketerObj.id,
+          isSupervisor: newRole === 'admin' ? Boolean(marketerObj.isSupervisor) : false,
+          name: marketerObj.name || resolvedEmail.split('@')[0],
+          email: resolvedEmail,
+          phone: marketerObj.phone,
+          avatar: marketerObj.avatar,
+          createdAt: new Date().toISOString(),
+        };
+        nextAccounts = [...userAccountsRef.current, updatedAcc];
+      }
+
+      recentlyDeletedAccountIdsRef.current.delete(marketerObj.id);
+      recentlyDeletedAccountIdsRef.current.delete(updatedAcc.id);
+      if (resolvedEmail) {
+        pendingProtectedAccountEmailsRef.current.set(resolvedEmail, updatedAcc);
+      }
+
       userAccountsRef.current = nextAccounts;
       setUserAccounts(nextAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
-      void pushSliceNow({ userAccounts: nextAccounts });
+      void pushSliceNow({ marketers: nextMarketers, userAccounts: nextAccounts });
       void propagateAccessInBackground(nextAccounts);
 
       logActivity(
@@ -6314,7 +7059,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         message:
           newRole === 'admin'
             ? `تمت ترقية ${marketerObj.name} إلى الإدارة.`
-            : `تم إرجاع ${marketerObj.name} إلى مسوق.`,
+            : `تم إرجاع ${marketerObj.name} إلى مسوق ويمكنه الدخول مباشرة بنفس حساب Google.`,
       };
     },
     [isAdmin, logActivity, pushSliceNow, propagateAccessInBackground]
@@ -6329,15 +7074,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!marketerObj) {
         return { success: false, message: 'لم يتم العثور على المسوق.' };
       }
+      const marketerEmailNorm = (marketerObj.email || '').trim().toLowerCase();
 
       const nextMarketers = marketersRef.current.map((m) =>
         m.id === marketerId
           ? {
               ...m,
+              ...(marketerEmailNorm ? { email: marketerEmailNorm } : {}),
               isSupervisor: promote,
               permissions: {
                 ...m.permissions,
                 canViewSupervisor: promote,
+                ...(!promote
+                  ? {
+                      canViewDashboard: m.permissions?.canViewDashboard !== false,
+                      canViewBookings: m.permissions?.canViewBookings !== false,
+                      canViewMore: m.permissions?.canViewMore !== false,
+                    }
+                  : {}),
               },
             }
           : m
@@ -6346,31 +7100,85 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setMarketers(nextMarketers);
       StorageService.set(STORAGE_KEYS.MARKETERS, nextMarketers);
 
-      const nextAccounts = userAccountsRef.current.map((a) =>
-        a.marketerId === marketerId || a.id === marketerId ? { ...a, isSupervisor: promote } : a
-      );
+      const isMatchedAcc = (a: UserAccount) =>
+        a.marketerId === marketerId ||
+        a.id === marketerId ||
+        Boolean(marketerEmailNorm && a.email.trim().toLowerCase() === marketerEmailNorm);
+
+      let foundAccount = false;
+      let nextAccounts = userAccountsRef.current.map((a) => {
+        if (!isMatchedAcc(a)) return a;
+        foundAccount = true;
+        const aEmail = (marketerEmailNorm || a.email || '').trim().toLowerCase();
+        const isOwnerAcc = aEmail === OWNER_EMAIL;
+        if (!promote && !isOwnerAcc) {
+          const { coordinatorId: _c, guardId: _g, ...accRest } = a;
+          const reverted: UserAccount = {
+            ...accRest,
+            role: 'marketer',
+            marketerId: marketerObj.id,
+            isSupervisor: false,
+            name: marketerObj.name || a.name,
+            email: aEmail,
+            updatedAt: new Date().toISOString(),
+          };
+          recentlyDeletedAccountIdsRef.current.delete(reverted.id);
+          if (aEmail) pendingProtectedAccountEmailsRef.current.set(aEmail, reverted);
+          return reverted;
+        }
+        const promoted: UserAccount = {
+          ...a,
+          marketerId: marketerObj.id,
+          email: aEmail || a.email,
+          isSupervisor: promote,
+          updatedAt: new Date().toISOString(),
+        };
+        recentlyDeletedAccountIdsRef.current.delete(promoted.id);
+        if (aEmail) pendingProtectedAccountEmailsRef.current.set(aEmail, promoted);
+        return promoted;
+      });
+
+      if (!foundAccount && marketerEmailNorm && marketerEmailNorm.includes('@') && marketerEmailNorm !== OWNER_EMAIL) {
+        const createdAcc: UserAccount = {
+          id: marketerObj.id,
+          role: 'marketer',
+          marketerId: marketerObj.id,
+          isSupervisor: promote,
+          name: marketerObj.name || marketerEmailNorm.split('@')[0],
+          email: marketerEmailNorm,
+          phone: marketerObj.phone,
+          avatar: marketerObj.avatar,
+          createdAt: new Date().toISOString(),
+        };
+        recentlyDeletedAccountIdsRef.current.delete(createdAcc.id);
+        pendingProtectedAccountEmailsRef.current.set(marketerEmailNorm, createdAcc);
+        nextAccounts = [...nextAccounts, createdAcc];
+      }
+
+      recentlyDeletedAccountIdsRef.current.delete(marketerId);
       userAccountsRef.current = nextAccounts;
       setUserAccounts(nextAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, nextAccounts);
       void pushSliceNow({ marketers: nextMarketers, userAccounts: nextAccounts });
+      void propagateAccessInBackground(nextAccounts);
 
       logActivity(
         'الإدارة',
         'admin',
-        promote ? 'ترقية مسوق إلى مشرف (Supervisor)' : 'إلغاء صفة مشرف (Supervisor)',
+        promote ? 'ترقية مسوق إلى مشرف (Supervisor)' : 'إعادة المشرف إلى مسوق',
         promote
-          ? `تمت ترقية ${marketerObj.name} إلى مشرف (Supervisor) وتفعيل صلاحية عرض صفحة Supervisor.`
-          : `تمت إزالة صفة المشرف (Supervisor) عن ${marketerObj.name} وإخفاء صفحة Supervisor.`
+          ? `تمت ترقية ${marketerObj.name} إلى مشرف (Supervisor).`
+          : `تمت إعادة ${marketerObj.name} إلى مسوق بنفس البريد المضاف من الإدارة.`
       );
 
       return {
         success: true,
         message: promote
-          ? `تمت ترقية ${marketerObj.name} إلى Supervisor بنجاح.`
-          : `تم إلغاء ترقية ${marketerObj.name} كـ Supervisor.`,
+          ? `تمت ترقية ${marketerObj.name} إلى مشرف بنجاح.`
+          : `تمت إعادة ${marketerObj.name} إلى مسوق ويمكنه الدخول مباشرة بنفس البريد.`,
       };
     },
-    [isAdmin, logActivity, pushSliceNow]
+    [isAdmin, logActivity, pushSliceNow, propagateAccessInBackground]
   );
 
   const deleteUserAccount = useCallback(
@@ -6383,7 +7191,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { success: false, message: 'الحساب غير موجود.' };
       }
       if (target.email.trim().toLowerCase() === 'sakt2008@gmail.com') {
-        return { success: false, message: 'لا يمكن حذف حساب المالك الأساسي للنظام.' };
+        return { success: false, message: 'لا يمكن حذف حساب الإدارة الأساسي للنظام.' };
       }
       const adminCount = userAccountsRef.current.filter((a) => a.role === 'admin').length;
       if (target.role === 'admin' && adminCount <= 1) {
@@ -6423,6 +7231,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       localWriteEpochRef.current += 1;
       void deleteAuthorizedUserFromFirestore(target.email, firestoreSyncStateRef.current);
+      void propagateAccessInBackground(nextAccounts);
 
       logActivity('الإدارة', 'admin', 'حذف حساب مستخدم', `تم حذف حساب (${target.name}) - ${target.email} من النظام وFirebase`);
       triggerBrowserNotification('🗑️ تم حذف الحساب', `تم حذف حساب ${target.name} بنجاح من النظام وFirebase`, 'system');
@@ -6473,6 +7282,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (targetEmail) {
         void deleteAuthorizedUserFromFirestore(targetEmail, firestoreSyncStateRef.current);
       }
+      void propagateAccessInBackground(nextAccounts);
 
       logActivity('الإدارة', 'admin', 'حذف مسوق', `تم حذف المسوق (${target.name}) وجميع بيانات دخوله من النظام وFirebase`);
       triggerBrowserNotification('🗑️ تم حذف المسوق', `تم حذف المسوق ${target.name} ومزامنة Firebase بنجاح`, 'system');
@@ -6494,10 +7304,56 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!emailNorm || !emailNorm.includes('@')) {
         return { success: false, message: 'يرجى إدخال بريد إلكتروني صالح.' };
       }
+      if (emailNorm === OWNER_EMAIL && role !== 'admin') {
+        return { success: false, message: 'لا يمكن تغيير صلاحية حساب المالك الأساسي للنظام.' };
+      }
+
+      const defaultName = customName?.trim() || emailNorm.split('@')[0];
+      const today = new Date().toISOString().split('T')[0];
+      const expiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
       const existingAcc = userAccountsRef.current.find((acc) => acc.email.trim().toLowerCase() === emailNorm);
+      const existingMarketerByEmail = marketersRef.current.find(
+        (m) =>
+          (existingAcc?.marketerId && m.id === existingAcc.marketerId) ||
+          (existingAcc?.id && m.id === existingAcc.id) ||
+          (m.email && m.email.trim().toLowerCase() === emailNorm)
+      );
+      const existingCoordByEmail = coordinatorsRef.current.find(
+        (c) =>
+          (existingAcc?.coordinatorId && c.id === existingAcc.coordinatorId) ||
+          (existingAcc?.id && c.id === existingAcc.id) ||
+          (c.email && c.email.trim().toLowerCase() === emailNorm)
+      );
+      const existingGuardByEmail = guardsListRef.current.find(
+        (g) =>
+          (existingAcc?.guardId && g.id === existingAcc.guardId) ||
+          (existingAcc?.id && g.id === existingAcc.id) ||
+          (g.email && g.email.trim().toLowerCase() === emailNorm)
+      );
+
       if (existingAcc) {
+        if (existingAcc.role === 'admin' && role !== 'admin' && !isAdmin) {
+          return { success: false, message: 'هذه العملية مخصصة للإدارة العامة فقط.' };
+        }
+
+        const isAlreadyActiveMarketer =
+          role === 'marketer' &&
+          existingAcc.role === 'marketer' &&
+          !existingAcc.isSupervisor &&
+          Boolean(existingMarketerByEmail) &&
+          !existingMarketerByEmail?.isSupervisor &&
+          existingAcc.marketerId === existingMarketerByEmail?.id;
+
+        const isAlreadyMatchingOtherRole =
+          role !== 'marketer' &&
+          existingAcc.role === role &&
+          (role === 'admin' ||
+            (role === 'coordinator' && Boolean(existingCoordByEmail) && existingAcc.coordinatorId === existingCoordByEmail?.id) ||
+            (role === 'guard' && Boolean(existingGuardByEmail) && existingAcc.guardId === existingGuardByEmail?.id));
+
         // If a previous add saved locally while Firebase failed, retry pushing it to Firebase seamlessly
-        if (pendingProtectedAccountEmailsRef.current.has(emailNorm)) {
+        if (pendingProtectedAccountEmailsRef.current.has(emailNorm) && (isAlreadyActiveMarketer || isAlreadyMatchingOtherRole)) {
           const retryRes = await pushSliceNow({
             marketers: marketersRef.current,
             coordinators: coordinatorsRef.current,
@@ -6515,209 +7371,321 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             message: `تمت مزامنة وحفظ (${existingAcc.name || emailNorm}) في Firebase بنجاح.`,
           };
         }
-        return { success: false, message: 'هذا البريد الإلكتروني مسجل مسبقاً في النظام.' };
+
+        if (isAlreadyActiveMarketer || isAlreadyMatchingOtherRole) {
+          return { success: false, message: 'هذا البريد الإلكتروني مسجل مسبقاً في النظام.' };
+        }
       }
 
-      const defaultName = customName?.trim() || emailNorm.split('@')[0];
-      const today = new Date().toISOString().split('T')[0];
-      const expiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-
-      let newAccount: UserAccount;
-      let newMarketer: Marketer | undefined;
-      let newCoordinator: Coordinator | undefined;
-      let newGuard: Guard | undefined;
+      let targetAccount: UserAccount;
+      let nextMarketerRecord: Marketer | undefined;
+      let nextCoordRecord: Coordinator | undefined;
+      let nextGuardRecord: Guard | undefined;
+      let marketerWasReused = false;
+      let coordWasReused = false;
+      let guardWasReused = false;
 
       if (role === 'marketer') {
-        const id = `m${Date.now()}`;
-        const code = `MK-${100 + marketersRef.current.length + 1}`;
-        newMarketer = {
-          id,
-          name: defaultName,
-          email: emailNorm,
-          phone: '',
-          code,
-          commissionRate: 5,
-          joinDate: today,
-          bankAccount: '',
-          bankName: 'مصرف الراجحي',
-          nationalId: '',
-          falLicenseNumber: '',
-          avatar: `https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80`,
-          contract: {
-            contractNumber: `MKT-CTR-2026-${100 + marketersRef.current.length + 1}`,
-            contractDate: today,
-            expiryDate: expiry,
-            commissionRatePercent: 5,
-            status: 'active',
-            firstParty: 'إدارة AMASA RESORT',
-            firstPartyRepresentative: 'المدير العام التنفيذي',
-            secondParty: defaultName,
-            secondPartyPhone: '',
-            secondPartyEmail: emailNorm,
-            terms: [
-              'تستحق المسوقة عمولة 5% للحجز الجزئي (كتابة العقد فقط) أو 7% للحجز الكلي (متابعة كاملة حتى خروج العميل وإعادة التأمين).',
-              'يتم تسجيل الدخول حصراً عبر حساب Google الرسمي المعتمد.',
-              'تلتزم المسوقة بالحفاظ على سرية بيانات العملاء والأسعار المعتمدة.',
-            ],
-            isSigned: true,
-            signedDate: today,
-            notes: 'عقد مسوقة معتمدة - مضافة عبر البريد الإلكتروني',
-          },
-          permissions: {
-            canCreateBooking: true,
-            canEditPrices: false,
-            canViewAllBookings: false,
-            canBlockDates: false,
-            canViewCustomerContacts: true,
-            canExportReports: false,
-            canViewFinancials: false,
-            canCreateContract: true,
-            canEditDeposit: true,
-            canViewDashboard: true,
-            canViewGuardTasks: false,
-            canViewCalendar: false,
-            canViewBookings: true,
-            canViewProperties: false,
-            canViewMarketers: false,
-            canViewMore: true,
-            canViewKayanDetergents: false,
-            canManageTemplates: false,
-            canViewRentalContract: false,
-            canViewActivityLogs: false,
-            canManageMarketers: false,
-            canManageCoordinators: false,
-            canApprovePayouts: false,
-            canViewAdminFeesLedger: false,
-            canManageExpenses: false,
-          },
-        };
-        newAccount = {
-          id,
-          role: 'marketer',
-          marketerId: id,
-          name: defaultName,
-          email: emailNorm,
-          avatar: newMarketer.avatar,
-          createdAt: new Date().toISOString(),
-        };
+        if (existingMarketerByEmail) {
+          marketerWasReused = true;
+          nextMarketerRecord = {
+            ...existingMarketerByEmail,
+            name: customName?.trim() || existingMarketerByEmail.name || existingAcc?.name || defaultName,
+            email: emailNorm,
+            isSupervisor: false,
+            permissions: {
+              ...existingMarketerByEmail.permissions,
+              canViewSupervisor: false,
+              canViewDashboard: existingMarketerByEmail.permissions?.canViewDashboard !== false,
+              canViewBookings: existingMarketerByEmail.permissions?.canViewBookings !== false,
+              canViewMore: existingMarketerByEmail.permissions?.canViewMore !== false,
+            },
+          };
+        } else {
+          const id = `m${Date.now()}`;
+          const code = `MK-${100 + marketersRef.current.length + 1}`;
+          nextMarketerRecord = {
+            id,
+            name: customName?.trim() || existingAcc?.name || defaultName,
+            email: emailNorm,
+            phone: existingAcc?.phone || '',
+            code,
+            commissionRate: 5,
+            joinDate: today,
+            bankAccount: '',
+            bankName: 'مصرف الراجحي',
+            nationalId: '',
+            falLicenseNumber: '',
+            avatar: existingAcc?.avatar || `https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80`,
+            isSupervisor: false,
+            contract: {
+              contractNumber: `MKT-CTR-2026-${100 + marketersRef.current.length + 1}`,
+              contractDate: today,
+              expiryDate: expiry,
+              commissionRatePercent: 5,
+              status: 'active',
+              firstParty: 'إدارة AMASA RESORT',
+              firstPartyRepresentative: 'المدير العام التنفيذي',
+              secondParty: customName?.trim() || existingAcc?.name || defaultName,
+              secondPartyPhone: existingAcc?.phone || '',
+              secondPartyEmail: emailNorm,
+              terms: [
+                'تستحق المسوقة عمولة 5% للحجز الجزئي (كتابة العقد فقط) أو 7% للحجز الكلي (متابعة كاملة حتى خروج العميل وإعادة التأمين).',
+                'يتم تسجيل الدخول حصراً عبر حساب Google الرسمي المعتمد.',
+                'تلتزم المسوقة بالحفاظ على سرية بيانات العملاء والأسعار المعتمدة.',
+              ],
+              isSigned: true,
+              signedDate: today,
+              notes: 'عقد وساطة وتسويق معتمد - مضاف عبر البريد الإلكتروني',
+            },
+            permissions: {
+              canCreateBooking: true,
+              canEditPrices: false,
+              canViewAllBookings: false,
+              canBlockDates: false,
+              canViewCustomerContacts: true,
+              canExportReports: false,
+              canViewFinancials: false,
+              canCreateContract: true,
+              canEditDeposit: true,
+              canViewDashboard: true,
+              canViewGuardTasks: false,
+              canViewCalendar: false,
+              canViewBookings: true,
+              canViewProperties: false,
+              canViewMarketers: false,
+              canViewMore: true,
+              canViewKayanDetergents: false,
+              canManageTemplates: false,
+              canViewRentalContract: false,
+              canViewActivityLogs: false,
+              canManageMarketers: false,
+              canManageCoordinators: false,
+              canApprovePayouts: false,
+              canViewAdminFeesLedger: false,
+              canManageExpenses: false,
+              canViewSupervisor: false,
+            },
+          };
+        }
+
+        if (existingAcc) {
+          const { coordinatorId: _c, guardId: _g, ...accRest } = existingAcc;
+          targetAccount = {
+            ...accRest,
+            role: 'marketer',
+            marketerId: nextMarketerRecord.id,
+            isSupervisor: false,
+            name: nextMarketerRecord.name,
+            email: emailNorm,
+            avatar: nextMarketerRecord.avatar || existingAcc.avatar,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          targetAccount = {
+            id: nextMarketerRecord.id,
+            role: 'marketer',
+            marketerId: nextMarketerRecord.id,
+            isSupervisor: false,
+            name: nextMarketerRecord.name,
+            email: emailNorm,
+            avatar: nextMarketerRecord.avatar,
+            createdAt: new Date().toISOString(),
+          };
+        }
       } else if (role === 'coordinator') {
-        const id = `c-${Date.now()}`;
-        newCoordinator = {
-          id,
-          name: defaultName,
-          email: emailNorm,
-          phone: '',
-          specialty: 'تنسيق الحفلات والمناسبات',
-          status: 'available',
-          rating: 5.0,
-          completedTasks: 0,
-          avatar: `https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=200&q=80`,
-          permissions: {
-            canViewDashboard: true,
-            canViewGuardTasks: false,
-            canViewCalendar: false,
-            canViewBookings: true,
-            canViewProperties: false,
-            canViewMarketers: false,
-            canViewMore: false,
-            canViewKayanDetergents: false,
-            canViewAllBookings: false,
-            canViewCustomerContacts: true,
-            canCreateBooking: true,
-            canCreateContract: true,
-            canEditDeposit: true,
-          },
-        };
-        newAccount = {
-          id,
-          role: 'coordinator',
-          coordinatorId: id,
-          name: defaultName,
-          email: emailNorm,
-          avatar: newCoordinator.avatar,
-          createdAt: new Date().toISOString(),
-        };
+        if (existingCoordByEmail) {
+          coordWasReused = true;
+          nextCoordRecord = {
+            ...existingCoordByEmail,
+            name: customName?.trim() || existingCoordByEmail.name || existingAcc?.name || defaultName,
+            email: emailNorm,
+          };
+        } else {
+          const id = `c-${Date.now()}`;
+          nextCoordRecord = {
+            id,
+            name: customName?.trim() || existingAcc?.name || defaultName,
+            email: emailNorm,
+            phone: existingAcc?.phone || '',
+            specialty: 'تنسيق الحفلات والمناسبات',
+            status: 'available',
+            rating: 5.0,
+            completedTasks: 0,
+            avatar: existingAcc?.avatar || `https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=200&q=80`,
+            permissions: {
+              canViewDashboard: true,
+              canViewGuardTasks: false,
+              canViewCalendar: false,
+              canViewBookings: true,
+              canViewProperties: false,
+              canViewMarketers: false,
+              canViewMore: false,
+              canViewKayanDetergents: false,
+              canViewAllBookings: false,
+              canViewCustomerContacts: true,
+              canCreateBooking: true,
+              canCreateContract: true,
+              canEditDeposit: true,
+            },
+          };
+        }
+        if (existingAcc) {
+          const { marketerId: _m, guardId: _g, isSupervisor: _s, ...accRest } = existingAcc;
+          targetAccount = {
+            ...accRest,
+            role: 'coordinator',
+            coordinatorId: nextCoordRecord.id,
+            name: nextCoordRecord.name,
+            email: emailNorm,
+            avatar: nextCoordRecord.avatar || existingAcc.avatar,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          targetAccount = {
+            id: nextCoordRecord.id,
+            role: 'coordinator',
+            coordinatorId: nextCoordRecord.id,
+            name: nextCoordRecord.name,
+            email: emailNorm,
+            avatar: nextCoordRecord.avatar,
+            createdAt: new Date().toISOString(),
+          };
+        }
       } else if (role === 'guard') {
-        const id = `g${Date.now()}`;
-        newGuard = {
-          id,
-          name: defaultName,
-          jobTitle: 'حارس ومشرف ميداني',
-          phone: '',
-          email: emailNorm,
-          password: 'guard',
-          nationalId: '',
-          startDate: today,
-          iban: '',
-          salary: 3500,
-          avatar: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?auto=format&fit=crop&w=200&q=80',
-          permissions: {
-            canViewCalendar: false,
-            canViewCustomerContacts: true,
-            canConfirmArrival: true,
-            canReceiveInsurance: true,
-            canInspectUnit: true,
-            canRefundInsurance: true,
-            canViewDashboard: true,
-            canViewGuardTasks: true,
-            canViewBookings: false,
-            canViewProperties: false,
-            canViewMarketers: false,
-            canViewMore: false,
-            canViewKayanDetergents: false,
-            canBlockDates: false,
-          },
-        };
-        newAccount = {
-          id,
-          role: 'guard',
-          guardId: id,
-          name: defaultName,
-          email: emailNorm,
-          avatar: newGuard.avatar,
-          createdAt: new Date().toISOString(),
-        };
+        if (existingGuardByEmail) {
+          guardWasReused = true;
+          nextGuardRecord = {
+            ...existingGuardByEmail,
+            name: customName?.trim() || existingGuardByEmail.name || existingAcc?.name || defaultName,
+            email: emailNorm,
+          };
+        } else {
+          const id = `g${Date.now()}`;
+          nextGuardRecord = {
+            id,
+            name: customName?.trim() || existingAcc?.name || defaultName,
+            jobTitle: 'حارس ومشرف ميداني',
+            phone: existingAcc?.phone || '',
+            email: emailNorm,
+            password: 'guard',
+            nationalId: '',
+            startDate: today,
+            iban: '',
+            salary: 3500,
+            avatar: existingAcc?.avatar || 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?auto=format&fit=crop&w=200&q=80',
+            permissions: {
+              canViewCalendar: false,
+              canViewCustomerContacts: true,
+              canConfirmArrival: true,
+              canReceiveInsurance: true,
+              canInspectUnit: true,
+              canRefundInsurance: true,
+              canViewDashboard: true,
+              canViewGuardTasks: true,
+              canViewBookings: false,
+              canViewProperties: false,
+              canViewMarketers: false,
+              canViewMore: false,
+              canViewKayanDetergents: false,
+              canBlockDates: false,
+            },
+          };
+        }
+        if (existingAcc) {
+          const { marketerId: _m, coordinatorId: _c, isSupervisor: _s, ...accRest } = existingAcc;
+          targetAccount = {
+            ...accRest,
+            role: 'guard',
+            guardId: nextGuardRecord.id,
+            name: nextGuardRecord.name,
+            email: emailNorm,
+            avatar: nextGuardRecord.avatar || existingAcc.avatar,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          targetAccount = {
+            id: nextGuardRecord.id,
+            role: 'guard',
+            guardId: nextGuardRecord.id,
+            name: nextGuardRecord.name,
+            email: emailNorm,
+            avatar: nextGuardRecord.avatar,
+            createdAt: new Date().toISOString(),
+          };
+        }
       } else {
-        const id = `admin-${Date.now()}`;
-        newAccount = {
-          id,
-          role: 'admin',
-          name: defaultName,
-          email: emailNorm,
-          createdAt: new Date().toISOString(),
-        };
+        if (existingAcc) {
+          targetAccount = {
+            ...existingAcc,
+            role: 'admin',
+            name: customName?.trim() || existingAcc.name || defaultName,
+            email: emailNorm,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          const id = `admin-${Date.now()}`;
+          targetAccount = {
+            id,
+            role: 'admin',
+            ...(existingMarketerByEmail ? { marketerId: existingMarketerByEmail.id } : {}),
+            name: defaultName,
+            email: emailNorm,
+            createdAt: new Date().toISOString(),
+          };
+        }
       }
 
-      // Compute updated arrays from latest refs (zero stale closures!) and protect new email
-      const updatedAccounts = [...userAccountsRef.current, newAccount];
-      const updatedMarketers = newMarketer ? [...marketersRef.current, newMarketer] : marketersRef.current;
-      const updatedCoordinators = newCoordinator ? [...coordinatorsRef.current, newCoordinator] : coordinatorsRef.current;
-      const updatedGuardsList = newGuard ? [...guardsListRef.current, newGuard] : guardsListRef.current;
+      // Compute updated arrays from latest refs (zero stale closures!) and protect email
+      const updatedAccounts = existingAcc
+        ? userAccountsRef.current.map((a) => (a.id === existingAcc.id ? targetAccount : a))
+        : [...userAccountsRef.current, targetAccount];
 
-      pendingProtectedAccountEmailsRef.current.set(emailNorm, newAccount);
-      recentlyDeletedAccountIdsRef.current.delete(newAccount.id);
+      const updatedMarketers = nextMarketerRecord
+        ? marketerWasReused
+          ? marketersRef.current.map((m) => (m.id === nextMarketerRecord!.id ? nextMarketerRecord! : m))
+          : [...marketersRef.current, nextMarketerRecord]
+        : marketersRef.current;
+
+      const updatedCoordinators = nextCoordRecord
+        ? coordWasReused
+          ? coordinatorsRef.current.map((c) => (c.id === nextCoordRecord!.id ? nextCoordRecord! : c))
+          : [...coordinatorsRef.current, nextCoordRecord]
+        : coordinatorsRef.current;
+
+      const updatedGuardsList = nextGuardRecord
+        ? guardWasReused
+          ? guardsListRef.current.map((g) => (g.id === nextGuardRecord!.id ? nextGuardRecord! : g))
+          : [...guardsListRef.current, nextGuardRecord]
+        : guardsListRef.current;
+
+      pendingProtectedAccountEmailsRef.current.set(emailNorm, targetAccount);
+      recentlyDeletedAccountIdsRef.current.delete(targetAccount.id);
+      if (nextMarketerRecord) recentlyDeletedAccountIdsRef.current.delete(nextMarketerRecord.id);
+      if (nextCoordRecord) recentlyDeletedAccountIdsRef.current.delete(nextCoordRecord.id);
+      if (nextGuardRecord) recentlyDeletedAccountIdsRef.current.delete(nextGuardRecord.id);
 
       userAccountsRef.current = updatedAccounts;
       setUserAccounts(updatedAccounts);
       StorageService.set(STORAGE_KEYS.USER_ACCOUNTS, updatedAccounts);
 
-      if (newMarketer) {
+      if (nextMarketerRecord) {
         marketersRef.current = updatedMarketers;
         setMarketers(updatedMarketers);
         StorageService.set(STORAGE_KEYS.MARKETERS, updatedMarketers);
       }
-      if (newCoordinator) {
+      if (nextCoordRecord) {
         coordinatorsRef.current = updatedCoordinators;
         setCoordinators(updatedCoordinators);
         StorageService.set(STORAGE_KEYS.COORDINATORS, updatedCoordinators);
       }
-      if (newGuard) {
+      if (nextGuardRecord) {
         guardsListRef.current = updatedGuardsList;
         setGuardsList(updatedGuardsList);
         StorageService.set(STORAGE_KEYS.GUARDS_LIST, updatedGuardsList);
       }
 
-      // Step 1 (Critical): Push authorizedUsers + staffMembers first so adding a marketer never fails due to unrelated collections
+      // Step 1 (Critical): Push authorizedUsers + staffMembers first so adding/reverting a marketer never fails due to unrelated collections
       const saveResult = await pushSliceNow({
         marketers: updatedMarketers,
         coordinators: updatedCoordinators,
@@ -6734,8 +7702,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ? 'حارس'
           : 'إدارة';
 
-      logActivity('الإدارة', 'admin', 'إضافة عضو بالبريد', `تمت إضافة (${defaultName} - ${emailNorm}) بصلاحية: ${roleAr}`);
-      triggerBrowserNotification('✨ إضافة عضو جديد', `تمت إضافة (${defaultName}) بنجاح. يمكنه الدخول عبر زر Google.`);
+      const displayTargetName = targetAccount.name || defaultName;
+      logActivity(
+        'الإدارة',
+        'admin',
+        existingAcc ? 'تحديث/إعادة صلاحية عضو بالبريد' : 'إضافة عضو بالبريد',
+        `تم ${existingAcc ? 'تحديث وإعادة' : 'إضافة'} (${displayTargetName} - ${emailNorm}) بصلاحية: ${roleAr}`
+      );
+      triggerBrowserNotification(
+        existingAcc ? '✨ تحديث صلاحية العضو' : '✨ إضافة عضو جديد',
+        `تم ${existingAcc ? 'تحديث صلاحية' : 'إضافة'} (${displayTargetName}) بنجاح. يمكنه الدخول عبر زر Google.`
+      );
 
       if (!saveResult.ok) {
         return {
@@ -6749,10 +7726,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       return {
         success: true,
-        message: `تمت إضافة (${defaultName}) بصلاحية ${roleAr} وحفظه في Firebase بنجاح (${updatedAccounts.length} مصرح لهم). يستطيع الآن تسجيل الدخول مباشرة عبر حساب Google.`,
+        message: existingAcc
+          ? `تمت إعادة (${displayTargetName}) إلى صلاحية ${roleAr} وحفظه في Firebase بنجاح. يستطيع الآن تسجيل الدخول مباشرة عبر حساب Google.`
+          : `تمت إضافة (${displayTargetName}) بصلاحية ${roleAr} وحفظه في Firebase بنجاح (${updatedAccounts.length} مصرح لهم). يستطيع الآن تسجيل الدخول مباشرة عبر حساب Google.`,
       };
     },
-    [logActivity, triggerBrowserNotification, pushSliceNow, propagateAccessInBackground]
+    [isAdmin, canManageMarketers, canManageCoordinators, logActivity, triggerBrowserNotification, pushSliceNow, propagateAccessInBackground]
   );
 
   const setDateOverride = useCallback((propertyId: string, date: string, override: Partial<DateOverride>, sectionId?: string) => {
@@ -6892,6 +7871,89 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [properties, selectedProperty, setDateOverridesBulk]
   );
 
+  // ───── حماية الحجز المزدوج: لا حجز ولا طلب عربون فوق يوم محجوز أو معلّق بعربون ─────
+  const digitsOnlyPhone = (v?: string) => String(v || '').replace(/\D/g, '').replace(/^966/, '0');
+  const isBasicPhoneValid = (v?: string) => {
+    const t = String(v || '').trim();
+    return t !== '' && t !== '05' && t.replace(/\D/g, '').length >= 9;
+  };
+  /**
+   * يرجع نص رسالة عند وجود تعارض، أو null إن كانت كل الأيام متاحة.
+   * المعلّق بعربون يُسمح به فقط لصاحبه (نفس جوال العميل أو نفس المسوّق).
+   */
+  const findBookingDateConflict = (opts: {
+    propertyId: string;
+    dates: string[];
+    sectionId?: string;
+    estateParts?: EstatePartRef[];
+    customerPhone?: string;
+    ownerMarketerId?: string;
+  }): string | null => {
+    const props = propertiesRef.current;
+    const prop = props.find((x) => x.id === opts.propertyId);
+    if (!prop) return null;
+    const today = localTodayStr();
+    const dates = [...new Set(opts.dates)].filter((d) => d >= today).sort();
+    const now = Date.now();
+    const isFull = !opts.sectionId || opts.sectionId === 'all';
+    const wholeIds = wholeIdsOf(opts.propertyId);
+    const hasSections = wholeIds.length >= 2;
+    const linkedIds = prop.mergedConfig?.linkedPropertyIds || prop.mergedPropertyIds || [];
+    const isLinkedParent = Boolean(prop.isMergedProperty || prop.mergedConfig?.isMerged) && linkedIds.length > 0;
+    const parents = props.filter(
+      (p) =>
+        (p.isMergedProperty || p.mergedConfig?.isMerged) &&
+        (p.mergedConfig?.linkedPropertyIds?.includes(opts.propertyId) || p.mergedPropertyIds?.includes(opts.propertyId))
+    );
+    const parentIds = parents.map((p) => p.id);
+    const myPhone = digitsOnlyPhone(opts.customerPhone);
+
+    for (const d of dates) {
+      // 1) حجوزات مؤكدة
+      const hit = bookingsRef.current.find((b) => {
+        if (b.status === 'cancelled' || (b.isSpecialBooking && !b.isSupervisorBooking)) return false;
+        if (!(d >= b.checkInDate && d < b.checkOutDate)) return false;
+        if (opts.estateParts && opts.estateParts.length > 0) {
+          return opts.estateParts.some((part) => bookingOccupiesPart(b, part, prop));
+        }
+        if (b.propertyId === opts.propertyId) {
+          if (!hasSections) return true;
+          if (isFull) return true;
+          return !b.sectionId || b.sectionId === 'all' || b.sectionId === opts.sectionId;
+        }
+        if (isLinkedParent && linkedIds.includes(b.propertyId)) return true;
+        if (parentIds.includes(b.propertyId)) {
+          return estateBookingBlocksUnit(b, opts.propertyId, opts.sectionId && opts.sectionId !== 'all' ? opts.sectionId : null);
+        }
+        return false;
+      });
+      if (hit) {
+        return `اليوم ${d} محجوز مسبقاً (${hit.propertyName || 'حجز مؤكد'})، ولا يمكن إضافة حجز فوقه.`;
+      }
+
+      // 2) طلبات عربون سارية (مهلة 15 دقيقة)
+      let keys: string[] = [];
+      if (opts.estateParts && opts.estateParts.length > 0) {
+        keys = estateOverrideKeys(prop, opts.estateParts, d, props);
+      } else if (!isFull) {
+        keys = [`${opts.propertyId}_${opts.sectionId}_${d}`];
+      } else {
+        keys = [`${opts.propertyId}_${d}`, ...wholeIds.map((sid) => `${opts.propertyId}_${sid}_${d}`)];
+      }
+      for (const k of keys) {
+        const ov = dateOverridesRef.current[k];
+        if (ov?.status === 'waiting_deposit' && (ov.waitingDepositExpiresAt || 0) > now) {
+          const sameCustomer = myPhone !== '' && digitsOnlyPhone(ov.waitingCustomerPhone) === myPhone;
+          const sameMarketer = Boolean(opts.ownerMarketerId && ov.waitingMarketerId && ov.waitingMarketerId === opts.ownerMarketerId);
+          if (!sameCustomer && !sameMarketer) {
+            return `اليوم ${d} عليه طلب عربون ساري لعميل آخر (مهلة 15 دقيقة)، ولا يمكن إضافة حجز أو طلب فوقه.`;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
   const requestDeposit = useCallback(
     ({
       propertyId,
@@ -6938,13 +8000,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }) => {
       const prop = properties.find((p) => p.id === propertyId) || selectedProperty;
       const displayName = sectionName ? `${prop.name} (${sectionName})` : prop.name;
-      const targetMarketer = marketers.find((m) => m.id === (marketerId || currentMarketerId));
+      const explicitMarketerId = marketerId || (!isAdmin ? currentMarketerId : '');
+      const targetMarketer =
+        marketers.find((m) => m.id === explicitMarketerId) ||
+        (!isSupervisorBooking && !isAdmin ? currentMarketer : null);
+      const resolvedWaitMarketerId =
+        targetMarketer?.id || (!isSupervisorBooking && !isAdmin && currentMarketerId ? currentMarketerId : undefined);
+      const resolvedWaitMarketerName =
+        targetMarketer?.name || (isSupervisorBooking ? 'Supervisor' : !isAdmin ? currentMarketer?.name : undefined);
       const expiresAt = Date.now() + 900 * 1000; // 15 minutes = 900 seconds
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = localTodayStr();
       const validDates = dates.filter((d) => d >= todayStr);
       if (validDates.length === 0) {
-        return { whatsappUrl: '', message: '' };
+        throw new Error('اختر يومًا متاحًا واحدًا على الأقل (لا يمكن طلب عربون على أيام ماضية).');
       }
+      const depositConflict = findBookingDateConflict({
+        propertyId,
+        dates: validDates,
+        sectionId,
+        estateParts: holdParts,
+        customerPhone,
+        ownerMarketerId: explicitMarketerId,
+      });
+      if (depositConflict) throw new Error(depositConflict);
 
       const resolvedBookingType =
         bookingType ||
@@ -6964,8 +8042,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             waitingCustomerName: customerName,
             waitingCustomerPhone: customerPhone,
             waitingDepositAmount: depositAmount,
-            waitingMarketerName: targetMarketer?.name || (isSupervisorBooking ? 'Supervisor' : undefined),
-            waitingMarketerId: targetMarketer?.id,
+            waitingMarketerName: resolvedWaitMarketerName,
+            waitingMarketerId: resolvedWaitMarketerId,
             waitingCommissionRate: resolvedCommissionRate,
             waitingBookingType: resolvedBookingType,
           };
@@ -7044,8 +8122,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         checkInTime: prop.checkInTimeText || 'الساعة 4:00 عصراً',
         checkOutDate: formattedOutDate,
         checkOutTime: prop.checkOutTimeText || 'الساعة 2:00 ظهراً',
+        breakfastTime: prop.breakfastTimeText || '',
         contractTerms: termsText,
-        guardName: prop.assignedGuardName || 'أبو راشد',
+        guardName: prop.assignedGuardName || 'الحارس',
         businessPhone: AMASA_BUSINESS_PHONE,
         marketerName: targetMarketer?.name || (isSupervisorBooking ? 'Supervisor' : 'مسوق معتمد'),
       });
@@ -7070,8 +8149,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
-      const cleanPhone = customerPhone.replace(/\D/g, '').replace(/^0/, '966');
-      const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`;
+      const digitsOnly = String(customerPhone || '').replace(/\D/g, '');
+      const validWhatsappPhone =
+        customerPhone && customerPhone.trim() !== '05' && digitsOnly.length >= 9 ? customerPhone.trim() : '';
+      const whatsappUrl = buildCustomerWhatsappUrl(validWhatsappPhone, msg);
 
       logActivity(
         targetMarketer?.name || (isSupervisorBooking ? 'Supervisor' : 'المسوق'),
@@ -7082,7 +8163,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       return { whatsappUrl, message: msg };
     },
-    [properties, selectedProperty, marketers, currentMarketerId, messageTemplates, triggerBrowserNotification, userRole, logActivity]
+    [properties, selectedProperty, marketers, currentMarketerId, currentMarketer, isAdmin, messageTemplates, triggerBrowserNotification, userRole, logActivity]
   );
 
   const cancelDepositWait = useCallback((propertyId: string, dates: string[], sectionId?: string) => {
@@ -7208,16 +8289,32 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }) => {
       const prop = properties.find((p) => p.id === propertyId) || selectedProperty;
       const displayName = sectionName ? `${prop.name} (${sectionName})` : prop.name;
-      const targetMarketer = marketers.find((m) => m.id === (supIdParam || marketerId || currentMarketerId));
       const isSupBooking = Boolean(isSupBookingParam || bookingTypeParam === 'supervisor');
+      const explicitConfirmMarketerId = supIdParam || marketerId || (!isAdmin ? currentMarketerId : '');
+      const targetMarketer =
+        marketers.find((m) => m.id === explicitConfirmMarketerId) ||
+        (!isSupBooking && !isAdmin ? currentMarketer : null);
 
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = localTodayStr();
       const validDates = dates.filter((d) => d >= todayStr);
-      const sortedDates = [...(validDates.length > 0 ? validDates : dates)].sort();
+      // البيانات الأساسية قبل إصدار العقد: أيام صالحة + اسم العميل + جوال صحيح
+      if (validDates.length === 0) throw new Error('لا يمكن إصدار العقد: اختر أيامًا صالحة (غير ماضية).');
+      if (!String(customerName || '').trim()) throw new Error('لا يمكن إصدار العقد: اسم العميل مطلوب.');
+      if (!isBasicPhoneValid(customerPhone)) throw new Error('لا يمكن إصدار العقد: رقم جوال العميل غير صحيح.');
+      const confirmConflict = findBookingDateConflict({
+        propertyId,
+        dates: validDates,
+        sectionId,
+        estateParts,
+        customerPhone,
+        ownerMarketerId: explicitConfirmMarketerId,
+      });
+      if (confirmConflict) throw new Error(confirmConflict);
+      const sortedDates = [...validDates].sort();
       const checkInDate = sortedDates[0];
       const lastNight = sortedDates[sortedDates.length - 1];
-      const checkOutDateObj = new Date(lastNight);
-      checkOutDateObj.setDate(checkOutDateObj.getDate() + 1);
+      const checkOutDateObj = new Date(`${lastNight}T00:00:00Z`);
+      checkOutDateObj.setUTCDate(checkOutDateObj.getUTCDate() + 1);
       const checkOutDate = checkOutDateObj.toISOString().split('T')[0];
 
       const nightsCount = sortedDates.length;
@@ -7256,6 +8353,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           sectionId,
           sectionName,
           globalFallbackTemplate: messageTemplates.contract,
+          allProperties: propertiesRef.current,
         });
 
       const adaptedTerms =
@@ -7278,6 +8376,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         وقت_الدخول: prop.checkInTimeText,
         تاريخ_الخروج: `${outDayName} ${outDayNum} ${outMonthName} ( ${outMonthNum} ) ${outYear} م`,
         وقت_الخروج: prop.checkOutTimeText,
+        وقت_الفطور: prop.breakfastTimeText || '',
         عدد_الليالي: nightsCount,
         المبلغ_الإجمالي: totalPrice,
         مبلغ_العربون: depositPaid,
@@ -7314,6 +8413,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
+      {
+        const bfAvailable = Boolean(breakfastPrice && breakfastPrice > 0);
+        const coAvailable = Boolean(coordinatorPrice && coordinatorPrice > 0);
+        contractText += `\n\n🍳 الإفطار: ${bfAvailable ? 'يوجد' : 'لا يوجد'}\n🛎️ خدمة التنسيق: ${coAvailable ? 'يوجد' : 'لا يوجد'}`;
+      }
+
       if (!contractText.includes('الشروط والأحكام') && !contractText.includes(termsText)) {
         contractText += `\n\n📌 الشروط والأحكام:\n${termsText}`;
       }
@@ -7331,6 +8436,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               }, 0))
         : sortedDates.reduce((sum, d) => {
             const k = sectionId ? `${propertyId}_${sectionId}_${d}` : `${propertyId}_${d}`;
+            if (estateParts && estateParts.length > 0) {
+              return sum + getPartsAdminFee(estateParts, propertiesRef.current, dateOverridesRef.current, d);
+            }
             const ov = dateOverrides[k] || dateOverrides[`${propertyId}_${d}`];
             if (ov?.adminFee !== undefined) return sum + ov.adminFee;
             const dayOfWeek = new Date(d).getDay();
@@ -7377,8 +8485,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         depositReceiptUrl: isRenderableReceiptUrl(receiptDataUrl) ? receiptDataUrl : undefined,
         receiptFileName,
         receiptDataUrl: isRenderableReceiptUrl(receiptDataUrl) ? receiptDataUrl : undefined,
-        marketerId: isSupBooking ? resolvedSupId : targetMarketer?.id,
-        marketerName: isSupBooking ? resolvedSupName : targetMarketer?.name,
+        marketerId: isSupBooking ? resolvedSupId : (targetMarketer?.id || (!isAdmin && currentMarketerId ? currentMarketerId : undefined)),
+        marketerName: isSupBooking ? resolvedSupName : (targetMarketer?.name || (!isAdmin ? currentMarketer?.name : undefined)),
         marketerCommission: commissionAmount,
         commissionRatePercent: rate,
         bookingType: resolvedBookingType,
@@ -7395,7 +8503,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         coordinatorPrice: coordinatorPrice || 0,
         baseNightlyTotal: nightsPrice,
         commissionStatus: 'pending',
-        supervisorFeeStatus: isSupBooking ? undefined : ('pending' as const),
+        supervisorFeeStatus: 'pending' as const,
         status: 'confirmed',
         createdAt: new Date().toISOString().split('T')[0],
         notes: notes || `تم تأكيد الحجز بإرفاق الإيصال: ${receiptFileName}`,
@@ -7503,6 +8611,46 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const cleanPhone = customerPhone.replace(/\D/g, '').replace(/^0/, '966');
       const whatsappContractUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(contractText)}`;
 
+      let coordinatorWhatsappUrl: string | undefined;
+      let coordinatorMessage: string | undefined;
+      const hasCoordService = Boolean(
+        coordinatorService ||
+        coordinatorName ||
+        (coordinatorPrice && coordinatorPrice > 0)
+      );
+
+      if (hasCoordService) {
+        const coordName = coordinatorName || 'المنسقة';
+        const matchedCoord = coordinators.find((c) => c.name === coordName) || coordinators[0];
+        const coordPhone = matchedCoord?.phone || '0550000000';
+        const servicesListStr = coordinatorService || 'خدمة تنسيق المناسبات';
+        const totalServicesPrice = coordinatorPrice || 0;
+
+        const rawTpl = messageTemplates.coordinatorService || INITIAL_TEMPLATES.coordinatorService || '';
+        coordinatorMessage = fillTemplate(rawTpl, {
+          اسم_المنسقة: coordName,
+          اسم_العقار: prop.name,
+          رقم_الحجز: generatedBookingNumber,
+          تاريخ_الحجز: checkInDate,
+          وقت_الدخول: prop.checkInTimeText || 'الساعة 4:00 عصراً',
+          الساعة: prop.checkInTimeText || 'الساعة 4:00 عصراً',
+          اسم_العميل: customerName,
+          جوال_العميل: customerPhone,
+          الخدمة_المطلوبة: servicesListStr,
+          سعر_الخدمة: totalServicesPrice,
+        });
+
+        const cleanCoordPhone = coordPhone.replace(/\D/g, '').replace(/^0/, '966');
+        coordinatorWhatsappUrl = `https://wa.me/${cleanCoordPhone}?text=${encodeURIComponent(coordinatorMessage)}`;
+
+        logActivity(
+          isAdmin ? 'الإدارة' : currentMarketer?.name || 'مسوق',
+          userRole,
+          'إرسال إشعار للمنسقة عبر واتساب',
+          `تم تجهيز وتأكيد تفاصيل حجز ${generatedBookingNumber} وخدمات التنسيق إلى المنسقة ${coordName}`
+        );
+      }
+
       try {
         const sheetInfo = getSavedSpreadsheetInfo();
         if (sheetInfo.connected && sheetInfo.autoSync && sheetInfo.spreadsheetId) {
@@ -7510,23 +8658,52 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       } catch {}
 
-      return { booking: newBooking, whatsappContractUrl, contractText };
+      return {
+        booking: newBooking,
+        whatsappContractUrl,
+        contractText,
+        coordinatorWhatsappUrl,
+        coordinatorMessage,
+        hasCoordService,
+      };
     },
-    [properties, selectedProperty, marketers, currentMarketerId, bookings.length, messageTemplates.contract, triggerBrowserNotification, dateOverrides, supervisorDateOverrides]
+    [properties, selectedProperty, marketers, currentMarketerId, currentMarketer, isAdmin, bookings.length, messageTemplates, triggerBrowserNotification, dateOverrides, supervisorDateOverrides, userRole, logActivity]
   );
 
   const addBooking = useCallback(
     (params: Partial<Booking> & { propertyId: string; customerName: string; customerPhone: string; checkInDate: string; checkOutDate: string }) => {
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = localTodayStr();
       const validCheckIn = params.checkInDate < todayStr ? todayStr : params.checkInDate;
       const validCheckOut =
         params.checkOutDate <= validCheckIn
-          ? new Date(new Date(validCheckIn).getTime() + 86400000).toISOString().split('T')[0]
+          ? new Date(new Date(`${validCheckIn}T00:00:00Z`).getTime() + 86400000).toISOString().split('T')[0]
           : params.checkOutDate;
 
       const prop = properties.find((p) => p.id === params.propertyId) || selectedProperty;
-      const marketerId = params.marketerId || (isAdmin ? undefined : currentMarketerId);
-      const marketerObj = marketers.find((m) => m.id === marketerId);
+      const marketerId = params.marketerId || (isAdmin ? undefined : (currentMarketerId || currentMarketer?.id));
+      if (!(params.isAdminBooking || params.bookingType === 'admin')) {
+        if (!String(params.customerName || '').trim()) throw new Error('لا يمكن إنشاء الحجز: اسم العميل مطلوب.');
+        if (!isBasicPhoneValid(params.customerPhone)) throw new Error('لا يمكن إنشاء الحجز: رقم جوال العميل غير صحيح.');
+      }
+      {
+        const nightsList: string[] = [];
+        const cur = new Date(`${validCheckIn}T00:00:00Z`);
+        const endD = new Date(`${validCheckOut}T00:00:00Z`);
+        while (cur < endD) {
+          nightsList.push(cur.toISOString().split('T')[0]);
+          cur.setUTCDate(cur.getUTCDate() + 1);
+        }
+        const addConflict = findBookingDateConflict({
+          propertyId: params.propertyId,
+          dates: nightsList,
+          sectionId: params.sectionId,
+          estateParts: params.estateParts,
+          customerPhone: params.customerPhone,
+          ownerMarketerId: marketerId,
+        });
+        if (addConflict) throw new Error(addConflict);
+      }
+      const marketerObj = marketers.find((m) => m.id === marketerId) || (!isAdmin ? currentMarketer : null);
       const isHamran = params.propertyId === 'hamran';
 
       // التحقق من التعارض لأي وحدة/عقار فيه قسمان فأكثر:
@@ -7628,7 +8805,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         null;
 
       const netTotal = (params.totalPrice || effectiveDefaultPrice) - (params.discount || 0);
-      const nightsPrice = params.baseNightlyTotal || (params.totalPrice || effectiveDefaultPrice);
+      const nightsPrice = params.baseNightlyTotal || Math.max(0, (params.totalPrice || effectiveDefaultPrice) - (params.breakfastPrice || 0) - (params.coordinatorPrice || 0));
       const resolvedBookingType = resolveBookingCommissionType({
         bookingType: params.bookingType,
         bookingCategory: params.bookingCategory,
@@ -7702,6 +8879,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const curr = new Date(validCheckIn);
         for (let i = 0; i < nights; i++) {
           const dStr = curr.toISOString().split('T')[0];
+          if (params.estateParts && params.estateParts.length > 0) {
+            sum += getPartsAdminFee(params.estateParts, propertiesRef.current, dateOverridesRef.current, dStr);
+            curr.setDate(curr.getDate() + 1);
+            continue;
+          }
           const sectionKey = params.sectionId ? `${params.propertyId}_${params.sectionId}_${dStr}` : `${params.propertyId}_${dStr}`;
           const ov = dateOverrides[sectionKey] || dateOverrides[`${params.propertyId}_${dStr}`];
           if (ov?.adminFee !== undefined) {
@@ -8044,6 +9226,26 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [updateBookingStatus]
   );
 
+  // حذف حجز نهائيا (للإدارة فقط) — يُحرّر التواريخ ويُعلَّم الصف في Google Sheet بأنه محذوف
+  const deleteBooking = useCallback(
+    (id: string) => {
+      if (!isAdmin) return;
+      const target = bookingsRef.current.find((b) => b.id === id);
+      if (!target) return;
+      setBookings((prev) => prev.filter((b) => b.id !== id));
+      logActivity(
+        'الإدارة',
+        userRole,
+        'حذف حجز',
+        `تم حذف الحجز ${target.bookingNumber} للعميل ${target.customerName} نهائياً.`
+      );
+      postBookingRowsToSheet([
+        { 'رقم الحجز': String(target.bookingNumber || target.id), 'الحالة': 'محذوف' },
+      ]);
+    },
+    [isAdmin, logActivity, userRole]
+  );
+
   const payMarketerCommission = useCallback((bookingId: string) => {
     if (!isAdmin && !canApprovePayouts) return;
     const existing = bookingsRef.current.find((b) => b.id === bookingId);
@@ -8246,7 +9448,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         اسم_العقار: bk?.propertyName || prop.name,
         وقت_الخروج: prop.checkOutTimeText || 'الساعة 2 م',
         مبلغ_التأمين: bk?.insuranceAmount || prop.insuranceAmount || 500,
-        اسم_الحارس: prop.assignedGuardName || guard.name || 'أبو راشد',
+        اسم_الحارس: prop.assignedGuardName || guard.name || 'الحارس',
       });
 
       const cleanPhone = (bk?.customerPhone || '0550000000').replace(/\D/g, '').replace(/^0/, '966');
@@ -8320,7 +9522,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         اسم_البنك: resolveBankInfo(prop, bk.sectionId, properties).bankName || prop.bankName,
         اسم_الحساب: resolveBankInfo(prop, bk.sectionId, properties).accountHolder || prop.accountHolder,
         رقم_الآيبان: resolveBankInfo(prop, bk.sectionId, properties).iban || 'لم تُدخل الإدارة الآيبان بعد',
-        اسم_الحارس: prop.assignedGuardName || guard.name || 'أبو راشد',
+        اسم_الحارس: prop.assignedGuardName || guard.name || 'الحارس',
       });
 
       const cleanPhone = (bk.customerPhone || '0550000000').replace(/\D/g, '').replace(/^0/, '966');
@@ -8351,7 +9553,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         : (bk.coordinatorService || 'خدمة تنسيق المناسبات');
       const totalServicesPrice = bk.coordinatorPrice || (bk.coordinatorServicesList ? bk.coordinatorServicesList.reduce((sum, s) => sum + s.price, 0) : 0);
 
-      const rawTpl = messageTemplates.coordinatorService || INITIAL_TEMPLATES.coordinatorService || '';
+      const matchedCoord = coordinators.find((c) => c.name === coordName || c.phone === coordPhone);
+      const rawTpl = matchedCoord?.customTemplate || messageTemplates.coordinatorService || INITIAL_TEMPLATES.coordinatorService || '';
       const msg = fillTemplate(rawTpl, {
         اسم_المنسقة: coordName,
         اسم_العقار: bk.propertyName || prop.name,
@@ -8382,7 +9585,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         coordinatorPhone: coordPhone,
       };
     },
-    [bookings, properties, selectedProperty, messageTemplates.coordinatorService, logActivity, isAdmin, currentMarketer?.name, userRole]
+    [bookings, properties, selectedProperty, coordinators, messageTemplates.coordinatorService, logActivity, isAdmin, currentMarketer?.name, userRole]
   );
 
   const markCheckedOut = useCallback(
@@ -8457,6 +9660,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     (bk: Booking, actor: string, actorRole: 'guard' | 'admin' | 'marketer' | 'coordinator', timeStr: string) => {
       const roleLabel = actorRole === 'guard' ? 'الحارس' : actorRole === 'admin' ? 'الإدارة' : 'الموظف';
       const needsPayment = (bk.remainingAmount || 0) > 0;
+      // يصل تنبيه الوصول لمسوق الحجز والمشرف والإدارة فقط
+      const alertMarketerIds = Array.from(
+        new Set([...(bk.marketerId ? [bk.marketerId] : []), ...marketers.filter((m) => m.isSupervisor).map((m) => m.id)])
+      );
       setNotifications((prev) => [
         {
           id: `notif-arrived-${bk.id}-${Date.now()}`,
@@ -8467,8 +9674,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           timestamp: 'الآن',
           read: false,
           type: 'booking',
-          targetAudience: 'all',
+          targetAudience: 'marketer',
           targetMarketerId: bk.marketerId,
+          targetMarketerIds: alertMarketerIds,
           propertyId: bk.propertyId,
           linkToBookingId: bk.id,
           priority: 'high' as any,
@@ -8480,7 +9688,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `أكّد ${roleLabel} (${actor}) الوصول الساعة ${timeStr}${bk.marketerName ? ` - للمسوق ${bk.marketerName}` : ''}`
       );
     },
-    [triggerBrowserNotification]
+    [triggerBrowserNotification, marketers]
   );
 
   const confirmAttendanceByGuard = useCallback(
@@ -8682,14 +9890,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       deductionAmount?: number;
       damageDescription?: string;
       damagePhotos?: { name: string; dataUrl: string }[];
+      receiptName?: string;
+      receiptDataUrl?: string;
     }) => {
-      const { bookingId, result, deductionAmount = 0, damageDescription, damagePhotos } = params;
+      const { bookingId, result, deductionAmount = 0, damageDescription, damagePhotos, receiptName, receiptDataUrl } = params;
       const bk = bookings.find((b) => b.id === bookingId);
       if (!bk) return;
       const timeStr = new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' });
       const guardName = guard.name || 'الحارس';
       const isRefund = result === 'full_refund';
       const returned = Math.max(0, bk.insuranceAmount - (isRefund ? 0 : deductionAmount));
+      const insRetMarketerIds = Array.from(
+        new Set([
+          ...(bk.marketerId ? [bk.marketerId] : []),
+          ...marketers.filter((m) => m.isSupervisor).map((m) => m.id),
+        ])
+      );
 
       setBookings((prev) =>
         prev.map((b) =>
@@ -8703,6 +9919,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 insuranceDeductionAmount: isRefund ? 0 : deductionAmount,
                 damageDescription: isRefund ? undefined : damageDescription,
                 damagePhotos: isRefund ? undefined : damagePhotos,
+                insuranceRefundReceiptName: receiptName || b.insuranceRefundReceiptName,
+                insuranceRefundReceiptUrl: receiptDataUrl || b.insuranceRefundReceiptUrl,
               }
         )
       );
@@ -8719,8 +9937,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           timestamp: 'الآن',
           read: false,
           type: 'insurance',
-          targetAudience: 'all',
+          targetAudience: insRetMarketerIds.length > 0 ? 'marketer' : 'admin_only',
           targetMarketerId: bk.marketerId,
+          ...(insRetMarketerIds.length > 0 ? { targetMarketerIds: insRetMarketerIds } : {}),
           propertyId: bk.propertyId,
           linkToBookingId: bk.id,
         },
@@ -8738,7 +9957,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `أعاد الحارس ${guardName} ${returned} ريال من التأمين للعميل ${bk.customerName}${isRefund ? '' : ` بعد خصم ${deductionAmount} ريال`}.`
       );
     },
-    [bookings, guard.name, logActivity, triggerBrowserNotification]
+    [bookings, marketers, guard.name, logActivity, triggerBrowserNotification]
   );
 
   const sendRefundReceiptToCustomer = useCallback(
@@ -9357,7 +10576,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         {
           id: `notif-cash-ins-guard-${Date.now()}`,
           title: `🛡️ إشعار للحارس: استلام التأمين كاش (${targetInsuranceAmount} ر.س) - ${bk.propertyName}`,
-          description: `إشعار من المسوقة (${actor}): العميل (${bk.customerName} - جوال: ${bk.customerPhone}) سيقوم بدفع مبلغ التأمين كاش وقدره (${targetInsuranceAmount} ريال) للحارس (${guard.name || 'أبو راشد'}). يرجى التوجه لاستلامه وتأكيده بالنظام.`,
+          description: `إشعار من المسوقة (${actor}): العميل (${bk.customerName} - جوال: ${bk.customerPhone}) سيقوم بدفع مبلغ التأمين كاش وقدره (${targetInsuranceAmount} ريال) للحارس (${guard.name || 'الحارس'}). يرجى التوجه لاستلامه وتأكيده بالنظام.`,
           timestamp: 'الآن',
           read: false,
           type: 'insurance',
@@ -10214,29 +11433,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const resetAllData = useCallback(() => {
     StorageService.clear();
-    setProperties(INITIAL_PROPERTIES);
+    setProperties([]);
     setMarketers(INITIAL_MARKETERS);
-    setGuard(INITIAL_GUARD);
-    setGuardsList(INITIAL_GUARDS_LIST);
-    setBookings(INITIAL_BOOKINGS);
+    setGuard(isDemoMode ? INITIAL_GUARD : { id: '', name: '', phone: '', email: '', avatar: '' });
+    setGuardsList([]);
+    setBookings([]);
     setDateOverrides({});
     setSupervisorDateOverrides({});
     setCustomSupervisorRates([]);
-    setActivityLogs(INITIAL_LOGS);
-    setNotifications(INITIAL_NOTIFICATIONS);
+    setActivityLogs([]);
+    setNotifications([]);
     setMessageTemplates(INITIAL_TEMPLATES);
-    setAdminBroadcasts(INITIAL_ADMIN_BROADCASTS);
+    setAdminBroadcasts([]);
     setAcknowledgedBroadcastIds([]);
-    setCoordinatorServices(INITIAL_COORDINATOR_SERVICES);
-    setCoordinators(INITIAL_COORDINATORS);
-    setGuardTasks(INITIAL_GUARD_TASKS);
+    setCoordinatorServices([]);
+    setCoordinators([]);
+    setGuardTasks([]);
     setKayanItems(INITIAL_KAYAN_ITEMS);
     setKayanSettings(KAYAN_DEFAULT_SETTINGS);
     setKayanOrders([]);
     setUserAccounts(INITIAL_USER_ACCOUNTS);
     setUserRole('admin');
     setCurrentMarketerId('');
-    setSelectedPropertyId('al-taraf');
+    setSelectedPropertyId('');
     setActiveTab('calendar');
   }, []);
 
@@ -10366,6 +11585,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return res;
   }, [syncPushSubscription, triggerBrowserNotification]);
 
+  const openDepositHoldInCalendar = useCallback(
+    (hold: Omit<PendingBookingHoldFocus, 'createdAt'>) => {
+      const sortedDates = [...(hold.dates || [])].filter(Boolean).sort();
+      setSelectedPropertyId(hold.propertyId);
+      setPendingBookingHoldFocus({
+        ...hold,
+        dates: sortedDates,
+        createdAt: Date.now(),
+      });
+      const destTab: ActiveTab = hold.targetTab || (canViewBookings ? 'bookings' : 'calendar');
+      setActiveTab(destTab);
+    },
+    [canViewBookings]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -10405,6 +11639,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         addMemberByEmail,
         isAuthenticated,
         isInitialHydrating,
+        authErrorMessage,
+        clearAuthError,
         isDemoMode,
         setIsAuthenticated,
         syncStatus,
@@ -10426,6 +11662,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         canViewCalendar,
         canViewBookings,
         canViewSupervisor,
+        canUseSupervisorBooking,
+        canUseAdminBooking,
         canViewProperties,
         canViewMarketers,
         canViewMore,
@@ -10509,6 +11747,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         updateBookingContractFields,
         updateBookingStatus,
         cancelBooking,
+  deleteBooking,
         sendCheckoutReminder,
         sendPaymentCompletionRequest,
         sendCoordinatorWhatsAppNotification,
@@ -10574,6 +11813,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setPreselectedDateForBooking,
         preselectedSectionForBooking,
         setPreselectedSectionForBooking,
+        pendingBookingHoldFocus,
+        setPendingBookingHoldFocus,
+        openDepositHoldInCalendar,
 
         messageTemplates,
         updateMessageTemplates,

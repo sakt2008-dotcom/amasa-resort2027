@@ -18,10 +18,6 @@ export interface AggregatedProperty {
   groups: UnitMediaGroup[];
   totalImages: number;
   totalVideos: number;
-  capacity: number;
-  bedrooms: number;
-  bathrooms: number;
-  areaM2: number;
   minPrice: number;
   maxPrice: number;
 }
@@ -40,10 +36,6 @@ export function getAggregatedProperty(p: Property, all: Property[]): AggregatedP
   const groups: UnitMediaGroup[] = [];
   const units: string[] = [];
   const prices: number[] = [];
-  let capacity = 0;
-  let bedrooms = 0;
-  let bathrooms = 0;
-  let areaM2 = 0;
   const seen = new Set<string>();
 
   const walk = (prop: Property, isRoot: boolean) => {
@@ -62,25 +54,20 @@ export function getAggregatedProperty(p: Property, all: Property[]): AggregatedP
       if (!isRoot) units.push(prop.name);
       sections.forEach((sec) => {
         if (isRoot) units.push(sec.name);
-        capacity += Number(sec.capacity) || 0;
-        bedrooms += Number(sec.bedrooms) || 0;
-        bathrooms += Number(sec.bathrooms) || 0;
-        areaM2 += Number(sec.areaM2) || 0;
         [sec.priceWeekday, sec.priceWeekend].forEach((v) => Number(v) > 0 && prices.push(Number(v)));
         groups.push({
           key: `${prop.id}:${sec.id}`,
           unitName: sections.length > 1 && !isRoot ? `${prop.name} › ${sec.name}` : sec.name,
           propertyId: prop.id,
           images: strImages(sec.images),
-          videos: (sec.videoItems || []).map((v) => ({ title: v.title, url: v.url })),
+          videos: (sec.videoItems && sec.videoItems.length
+            ? sec.videoItems
+            : (sec.videoUrls || []).map((url, i) => ({ title: `فيديو ${i + 1}`, url }))
+          ).map((v) => ({ title: v.title, url: v.url })),
         });
       });
     } else {
       units.push(prop.name);
-      capacity += Number(prop.capacity) || 0;
-      bedrooms += Number(prop.bedrooms) || 0;
-      bathrooms += Number(prop.bathrooms) || 0;
-      areaM2 += Number(prop.areaM2) || 0;
       [prop.basePriceWeekday, prop.basePriceWeekend].forEach((v) => Number(v) > 0 && prices.push(Number(v)));
       groups.push({
         key: `${prop.id}:self`,
@@ -119,10 +106,6 @@ export function getAggregatedProperty(p: Property, all: Property[]): AggregatedP
     groups,
     totalImages: groups.reduce((a, g) => a + g.images.length, 0),
     totalVideos: groups.reduce((a, g) => a + g.videos.length, 0),
-    capacity,
-    bedrooms,
-    bathrooms,
-    areaM2,
     minPrice: prices.length ? Math.min(...prices) : 0,
     maxPrice: prices.length ? Math.max(...prices) : 0,
   };
@@ -130,3 +113,72 @@ export function getAggregatedProperty(p: Property, all: Property[]): AggregatedP
 
 export const sameLocation = (a?: Property, b?: Property): boolean =>
   !!a && !!b && (a.location || '').trim() === (b.location || '').trim();
+
+export interface EffectiveMedia {
+  images: string[];
+  videos: { title: string; url: string }[];
+}
+
+/**
+ * الوسائط الفعلية للعرض والمشاركة:
+ * - قسم محدد: وسائط القسم، وإن خلت فوسائط الوحدة نفسها.
+ * - وحدة بلا أقسام: وسائطها.
+ * - وحدة بأقسام أو عقار حاوٍ: دمج وسائط كل أقسامها ووحداتها (بلا تكرار).
+ */
+export function getEffectiveMedia(p: Property, all: Property[], sectionId?: string | null): EffectiveMedia {
+  const dedupe = <T extends { url?: string }>(list: T[], key: (x: T) => string): T[] => {
+    const seen = new Set<string>();
+    return list.filter((x) => {
+      const k = key(x);
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+
+  const own = (): EffectiveMedia => ({
+    images: dedupe(strImages(p.images).map((url) => ({ url })), (x) => x.url).map((x) => x.url),
+    videos: dedupe(
+      (p.videoItems && p.videoItems.length
+        ? p.videoItems
+        : (p.videoUrls || []).map((url, i) => ({ title: `فيديو ${i + 1}`, url }))
+      ).map((v) => ({ title: v.title, url: (v.url || '').trim() })),
+      (x) => x.url
+    ),
+  });
+
+  if (sectionId && sectionId !== 'all') {
+    const sec = (p.sections || []).find((s) => s.id === sectionId);
+    if (sec) {
+      const images = strImages(sec.images);
+      const videos = (sec.videoItems && sec.videoItems.length
+        ? sec.videoItems
+        : (sec.videoUrls || []).map((url, i) => ({ title: `فيديو ${i + 1}`, url }))
+      ).map((v) => ({ title: v.title, url: (v.url || '').trim() }));
+      if (images.length || videos.length) {
+        return {
+          images: dedupe(images.map((url) => ({ url })), (x) => x.url).map((x) => x.url),
+          videos: dedupe(videos, (x) => x.url),
+        };
+      }
+    }
+    return own();
+  }
+
+  if (!isContainerProperty(p)) return own();
+
+  const agg = getAggregatedProperty(p, all);
+  const images = dedupe(
+    agg.groups.flatMap((g) => g.images).map((url) => ({ url })),
+    (x) => x.url
+  ).map((x) => x.url);
+  const videos = dedupe(
+    agg.groups.flatMap((g) => g.videos).map((v) => ({ title: v.title, url: (v.url || '').trim() })),
+    (x) => x.url
+  );
+  if (images.length === 0) {
+    const fallback = own();
+    return { images: fallback.images.length ? fallback.images : (p.coverImage ? [p.coverImage] : []), videos };
+  }
+  return { images, videos };
+}

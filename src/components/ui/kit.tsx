@@ -377,8 +377,10 @@ export const Act: React.FC<{
 export type ActStepTone = 'violet' | 'sand' | 'jade' | 'ink' | 'line';
 export const ActSteps: React.FC<{
   items: { key: string; label: string; value: string; icon: Ico; tone?: ActStepTone; done?: boolean; onClick: () => void; title?: string }[];
-}> = ({ items }) => (
-  <div className="kt-ax" role="list" style={vars({ '--n': items.length })}>
+  /** لون الإنجاز: أحمر عنابي (تبويب المغادرة) بدل الأخضر */
+  accent?: 'ruby';
+}> = ({ items, accent }) => (
+  <div className="kt-ax" role="list" data-accent={accent} style={vars({ '--n': items.length })}>
     {items.map(({ key, label, value, icon: Icon, tone = 'violet', done, onClick, title }) => (
       <button
         key={key}
@@ -389,7 +391,16 @@ export const ActSteps: React.FC<{
         aria-label={title || `${label} ${value}`}
         title={title}
       >
-        <span className="kt-ax-c" data-tone={tone} data-on={!!done}>
+        <span
+          className="kt-ax-c"
+          data-tone={tone}
+          data-on={!!done}
+          style={
+            accent === 'ruby' && (tone === 'jade' || done)
+              ? { background: 'linear-gradient(145deg,#b3294e,#7e1634)', color: '#fff', boxShadow: '0 0 0 2px rgba(201,164,92,.55)' }
+              : undefined
+          }
+        >
           <Icon size={20} strokeWidth={1.9} />
         </span>
         <span className="kt-ax-n">{label}</span>
@@ -581,7 +592,9 @@ export const Sheet: React.FC<{
   wide?: boolean;
   /** لا تُغلق النافذة باللمس خارجها (للنماذج الطويلة كي لا تضيع البيانات) */
   lockBackdrop?: boolean;
-}> = ({ title, icon, tone = 'ink', onClose, children, footer, wide, lockBackdrop }) => (
+  /** إجراء إضافي في الترويسة بجانب زر الإغلاق (مثل زر تخصيص القالب) */
+  headerAction?: React.ReactNode;
+}> = ({ title, icon, tone = 'ink', onClose, children, footer, wide, lockBackdrop, headerAction }) => (
   <div className="kt-ov" onClick={lockBackdrop ? undefined : onClose}>
     <div
       role="dialog"
@@ -593,6 +606,7 @@ export const Sheet: React.FC<{
       <header className="kt-sheet-h">
         {icon && <Tile icon={icon} tone={tone} dark size={40} />}
         <h4>{title}</h4>
+        {headerAction}
         <button type="button" onClick={onClose} aria-label="إغلاق" className="kt-sheet-x">
           <XIcon size={20} strokeWidth={1.8} />
         </button>

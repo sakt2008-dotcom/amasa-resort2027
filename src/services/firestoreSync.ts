@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -16,6 +17,18 @@ import {
 } from 'firebase/firestore';
 import { auth, db, firebaseConfig } from '../firebase';
 import { isPersonalDemoMode } from '../lib/demoMode';
+import {
+  OWNER_EMAIL,
+  StaffListsForReconcile,
+  isAccountLinkedToActiveStaff,
+  reconcileUserAccountsWithStaff,
+} from '../lib/staffAccountUtils';
+export {
+  OWNER_EMAIL,
+  type StaffListsForReconcile,
+  isAccountLinkedToActiveStaff,
+  reconcileUserAccountsWithStaff,
+};
 import {
   AdminBroadcastMessage,
   AppNotification,
@@ -98,8 +111,6 @@ export interface FirestoreErrorInfo {
     }[];
   };
 }
-
-export const OWNER_EMAIL = 'sakt2008@gmail.com';
 
 let currentSyncStatus: SyncStatus = 'connected';
 let currentSyncMessage = '';
@@ -234,6 +245,8 @@ export interface EnvelopeMeta {
 export interface FirestoreSyncState {
   metaCache: Record<string, EnvelopeMeta>;
   knownStaffEmails: string[];
+  /** Collections whose first read failed or came only from an offline cache: never treat them as "empty", never seed them. */
+  hydrationFailed?: Set<string>;
 }
 
 export function createFirestoreSyncState(): FirestoreSyncState {
@@ -249,7 +262,11 @@ export function isCurrentUserAdmin(accounts: UserAccount[]): boolean {
   return matched?.role === 'admin';
 }
 
-function buildAuthorizedEmailList(accounts: UserAccount[], syncState?: FirestoreSyncState): string[] {
+function buildAuthorizedEmailList(
+  accounts: UserAccount[],
+  syncState?: FirestoreSyncState,
+  isAdminCaller = false
+): string[] {
   const set = new Set<string>([OWNER_EMAIL]);
   const activeEmail = auth.currentUser?.email?.trim().toLowerCase();
   if (activeEmail && activeEmail.includes('@')) set.add(activeEmail);
@@ -259,21 +276,12 @@ function buildAuthorizedEmailList(accounts: UserAccount[], syncState?: Firestore
       set.add(em);
     }
   });
-  if (syncState) {
+  if (!isAdminCaller && syncState) {
     syncState.knownStaffEmails.forEach((em) => {
       const clean = em?.trim().toLowerCase();
       if (clean && clean.includes('@') && clean.length <= 160) {
         set.add(clean);
       }
-    });
-    // Include known team emails cached from Firestore metadata so non-admin creates remain visible to all staff
-    Object.values(syncState.metaCache).forEach((meta) => {
-      meta.authorizedEmails?.forEach((em) => {
-        const clean = em?.trim().toLowerCase();
-        if (clean && clean.includes('@') && clean.length <= 160) {
-          set.add(clean);
-        }
-      });
     });
   }
   return Array.from(set).slice(0, 50);
@@ -345,7 +353,7 @@ export async function fetchAuthorizedUserStatusFromFirestore(
 ): Promise<AuthorizedUserLookupResult> {
   if (isPersonalDemoMode()) return { status: 'offline', account: null };
   const fbUser = auth.currentUser;
-  if (!fbUser) return { status: 'offline', account: null };
+  if (!fbUser || !fbUser.email || !fbUser.emailVerified) return { status: 'offline', account: null };
   const emailNorm = email.trim().toLowerCase();
   const docRef = doc(db, 'authorizedUsers', emailNorm);
   const path = `authorizedUsers/${emailNorm}`;
@@ -366,13 +374,6 @@ export async function fetchAuthorizedUserStatusFromFirestore(
         return { status: 'not_found', account: null };
       }
     }
-    // Offline or network hiccup: gracefully check persistent local cache
-    try {
-      const cachedSnap = await getDoc(docRef);
-      if (cachedSnap.exists()) {
-        return { status: 'found', account: mapAuthorizedUserDoc(cachedSnap.data()) };
-      }
-    } catch {}
     return { status: 'offline', account: null };
   }
 }
@@ -382,11 +383,99 @@ export async function fetchAuthorizedUserFromFirestore(email: string): Promise<U
   return res.account;
 }
 
+export interface ActiveAppUserVerificationResult {
+  verified: boolean;
+  reason?: 'offline' | 'not_linked';
+  matchedStaffId?: string;
+}
+
+/**
+ * Verifies against Firestore server `staffMembers` that the authenticated account actually exists
+ * inside the app under an active user profile with the exact same email.
+ */
+export async function verifyActiveAppUserInFirestore(
+  account: UserAccount
+): Promise<ActiveAppUserVerificationResult> {
+  if (isPersonalDemoMode()) return { verified: true };
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
+    return { verified: false, reason: 'offline' };
+  }
+  const emailNorm = (account.email || '').trim().toLowerCase();
+  if (!emailNorm) return { verified: false, reason: 'not_linked' };
+  if (emailNorm === OWNER_EMAIL) return { verified: true, matchedStaffId: account.id };
+
+  // Standalone admin explicitly present in authorizedUsers
+  if (account.role === 'admin' && !account.marketerId && !account.coordinatorId && !account.guardId) {
+    return account.name && account.name.trim().length > 0
+      ? { verified: true, matchedStaffId: account.id }
+      : { verified: false, reason: 'not_linked' };
+  }
+
+  const expectedMemberType =
+    account.role === 'coordinator'
+      ? 'coordinator'
+      : account.role === 'guard'
+      ? 'guard'
+      : 'marketer';
+  const prefix = expectedMemberType === 'coordinator' ? 'co_' : expectedMemberType === 'guard' ? 'gd_' : 'mk_';
+  const candidateStaffId =
+    expectedMemberType === 'coordinator'
+      ? account.coordinatorId || account.id
+      : expectedMemberType === 'guard'
+      ? account.guardId || account.id
+      : account.marketerId || account.id;
+
+  try {
+    if (candidateStaffId) {
+      const directSnap = await getDocFromServer(doc(db, 'staffMembers', toSafeFirestoreId(`${prefix}${candidateStaffId}`)));
+      if (directSnap.exists()) {
+        const rec = directSnap.data()?.record;
+        if (
+          rec?.memberType === expectedMemberType &&
+          rec?.data &&
+          String(rec.data.email || '').trim().toLowerCase() === emailNorm
+        ) {
+          return { verified: true, matchedStaffId: String(rec.data.id || candidateStaffId) };
+        }
+      }
+    }
+
+    const qSnap = await getDocsFromServer(
+      query(collection(db, 'staffMembers'), where('authorizedEmails', 'array-contains', emailNorm))
+    );
+    let matchedId: string | undefined;
+    qSnap.forEach((d) => {
+      if (matchedId) return;
+      const rec = d.data()?.record;
+      if (
+        rec?.memberType === expectedMemberType &&
+        rec?.data &&
+        String(rec.data.email || '').trim().toLowerCase() === emailNorm
+      ) {
+        matchedId = String(rec.data.id || d.id.replace(/^(mk_|co_|gd_)/, ''));
+      }
+    });
+
+    if (matchedId) {
+      return { verified: true, matchedStaffId: matchedId };
+    }
+    return { verified: false, reason: 'not_linked' };
+  } catch (err: any) {
+    const errMsg = String(err?.code || err?.message || '').toLowerCase();
+    if (errMsg.includes('permission')) {
+      return { verified: false, reason: 'not_linked' };
+    }
+    return { verified: false, reason: 'offline' };
+  }
+}
+
 const VALID_EMAIL_KEY_REGEX = /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/;
 
 export async function syncAuthorizedUsersToFirestore(
   accounts: UserAccount[],
-  syncState: FirestoreSyncState
+  syncState: FirestoreSyncState,
+  options?: { pruneOrphans?: boolean }
 ): Promise<void> {
   if (isPersonalDemoMode()) return;
   const fbUser = auth.currentUser;
@@ -502,6 +591,38 @@ export async function syncAuthorizedUsersToFirestore(
     if (opCount >= 400) break;
   }
 
+  if (options?.pruneOrphans && opCount < 400) {
+    const activeEmailSet = new Set<string>([OWNER_EMAIL]);
+    accounts.forEach((acc) => {
+      const em = (acc?.email || '').trim().toLowerCase();
+      if (em && VALID_EMAIL_KEY_REGEX.test(em)) activeEmailSet.add(em);
+    });
+
+    const remoteEmailKeys = new Set<string>();
+    const callerEmail = fbUser.email.trim().toLowerCase();
+    if (callerEmail === OWNER_EMAIL) {
+      try {
+        const allSnap = await getDocsFromServer(collection(db, 'authorizedUsers'));
+        allSnap.forEach((d) => remoteEmailKeys.add(d.id.trim().toLowerCase()));
+      } catch {}
+    } else {
+      Object.keys(syncState.metaCache).forEach((k) => {
+        if (k.startsWith('authorizedUsers/')) {
+          remoteEmailKeys.add(k.slice('authorizedUsers/'.length).trim().toLowerCase());
+        }
+      });
+    }
+
+    for (const remoteEmail of remoteEmailKeys) {
+      if (opCount >= 400) break;
+      if (!remoteEmail || remoteEmail === OWNER_EMAIL || activeEmailSet.has(remoteEmail)) continue;
+      if (!VALID_EMAIL_KEY_REGEX.test(remoteEmail)) continue;
+      batch.delete(doc(db, 'authorizedUsers', remoteEmail));
+      delete syncState.metaCache[`authorizedUsers/${remoteEmail}`];
+      opCount += 1;
+    }
+  }
+
   if (opCount > 0) {
     try {
       await batch.commit();
@@ -542,6 +663,22 @@ export async function deleteCollectionDocFromFirestore(
   try {
     await deleteDoc(doc(db, collectionName, safeId));
     delete syncState.metaCache[path];
+    if (collectionName === 'bookings') {
+      try {
+        await deleteDoc(doc(db, 'occupancy', safeId));
+        delete syncState.metaCache[`occupancy/${safeId}`];
+      } catch {
+        // occupancy entry may not exist
+      }
+    }
+    if (collectionName === 'staffMembers') {
+      try {
+        await deleteDoc(doc(db, 'staffDirectory', safeId));
+        delete syncState.metaCache[`staffDirectory/${safeId}`];
+      } catch {
+        // directory entry may not exist yet
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -553,6 +690,8 @@ interface EnvelopeItemInput {
   status: string;
   amount: number;
   record: Record<string, any>;
+  /** Optional per-document reader list (admin writes only). Defaults to every authorized account. */
+  authorizedEmails?: string[];
 }
 
 interface SyncEnvelopeOptions {
@@ -597,7 +736,7 @@ async function syncEnvelopeCollection(
   const isAdmin = isCurrentUserAdmin(accounts);
   if (options.adminOnlyWrite && !isAdmin) return;
 
-  const defaultAuthorizedEmails = buildAuthorizedEmailList(accounts, syncState);
+  const defaultAuthorizedEmails = buildAuthorizedEmailList(accounts, syncState, isAdmin);
 
   const chunks: EnvelopeItemInput[][] = [];
   for (let i = 0; i < items.length; i += 350) {
@@ -649,7 +788,9 @@ async function syncEnvelopeCollection(
       const targetAuthorizedEmails =
         !isAdmin && docExistsRemotely && Array.isArray(existingAuthEmails) && existingAuthEmails.length > 0
           ? existingAuthEmails
-          : defaultAuthorizedEmails;
+          : item.authorizedEmails && item.authorizedEmails.length > 0
+            ? item.authorizedEmails
+            : defaultAuthorizedEmails;
 
       let sanitizedRecord = sanitizeForFirestore(item.record);
       try {
@@ -734,15 +875,55 @@ async function syncEnvelopeCollection(
   }
 }
 
+/**
+ * Occupancy projection: a privacy-safe copy of a booking (dates, property, section, status only — no customer,
+ * contact, money or marketer data) so that availability can be computed by staff who cannot read the booking itself.
+ */
+const OCCUPANCY_KEYS = [
+  'id',
+  'propertyId',
+  'propertyName',
+  'sectionId',
+  'sectionName',
+  'checkInDate',
+  'checkOutDate',
+  'status',
+  'estateParts',
+  'bookedTargets',
+  'isSpecialBooking',
+  'isSupervisorBooking',
+] as const;
+
+function toOccupancyBooking(b: Booking): Booking {
+  const out: any = { __occupancyStub: true };
+  for (const k of OCCUPANCY_KEYS) {
+    if ((b as any)[k] !== undefined) out[k] = (b as any)[k];
+  }
+  out.bookingNumber = '';
+  out.customerName = '';
+  out.customerPhone = '';
+  out.totalPrice = 0;
+  out.depositPaid = 0;
+  out.remainingAmount = 0;
+  return out as Booking;
+}
+
+/** Merge bookings the caller can read in full with occupancy stubs for the rest (full records win). */
+function mergeOccupancy(full: Booking[], occupancy: Booking[]): Booking[] {
+  const have = new Set(full.map((b) => b.id));
+  return [...full, ...occupancy.filter((o) => o && !have.has(o.id))];
+}
+
 export async function pushBookingsToFirestore(
   bookings: Booking[],
   accounts: UserAccount[],
   syncState: FirestoreSyncState
 ) {
   const allowed = new Set(['pending', 'waiting_deposit', 'pending_payment', 'confirmed', 'completed', 'cancelled']);
+  const realBookings = bookings.filter((b) => !(b as any).__occupancyStub);
   await syncEnvelopeCollection(
     'bookings',
-    bookings.map((b) => ({
+    realBookings.map((b) => ({
       rawId: b.id,
       title: `${b.bookingNumber || ''} - ${b.customerName || ''} - ${b.propertyName || ''}`.trim(),
       status: allowed.has(b.status) ? b.status : 'pending',
@@ -753,6 +934,30 @@ export async function pushBookingsToFirestore(
     syncState,
     { nonAdminImmutableStatuses: ['completed', 'cancelled'] }
   );
+  if (OCCUPANCY_PROJECTION) {
+    try {
+      const callerUid = auth.currentUser?.uid;
+      const callerIsAdmin = isCurrentUserAdmin(accounts);
+      // Non-admins may only publish occupancy for bookings they authored (rules enforce the same).
+      const mine = callerIsAdmin
+        ? realBookings
+        : realBookings.filter((b) => syncState.metaCache[`bookings/${toSafeFirestoreId(b.id)}`]?.authorUid === callerUid);
+      await syncEnvelopeCollection(
+        'occupancy',
+        mine.map((b) => ({
+          rawId: b.id,
+          title: String(b.propertyName || b.propertyId || 'occupancy'),
+          status: allowed.has(b.status) ? b.status : 'pending',
+          amount: 0,
+          record: toOccupancyBooking(b),
+        })),
+        accounts,
+        syncState
+      );
+    } catch (err) {
+      console.warn('Occupancy projection sync skipped:', err);
+    }
+  }
 }
 
 export async function pushPropertiesToFirestore(
@@ -795,6 +1000,47 @@ export async function pushAdminFeeBoxesToFirestore(
   );
 }
 
+/** Additive: publish/read the occupancy projection of bookings (no behaviour change for readable bookings). */
+const OCCUPANCY_PROJECTION = true;
+
+/**
+ * Rollout switch: when true, full staff records are readable only by admins and the staff member themself;
+ * everyone else reads the sanitized staffDirectory.
+ */
+const STAFF_NARROW_READERS = true;
+
+/** Personal / payroll fields that only admins and the staff member themself may read. */
+const STAFF_PRIVATE_KEYS = ['nationalId', 'bankAccount', 'bankName', 'iban', 'salary'];
+
+function toStaffDirectoryRecord(memberType: string, data: Record<string, any>) {
+  const safe: Record<string, any> = {};
+  for (const [k, v] of Object.entries(data || {})) {
+    if (!STAFF_PRIVATE_KEYS.includes(k)) safe[k] = v;
+  }
+  return { memberType, data: safe };
+}
+
+function cleanEmailList(list: Array<string | undefined | null>): string[] {
+  const set = new Set<string>();
+  list.forEach((e) => {
+    const em = String(e || '').trim().toLowerCase();
+    if (em.includes('@') && em.length <= 160) set.add(em);
+  });
+  return Array.from(set).slice(0, 50);
+}
+
+/** Overlays full (readable) staff records on top of the sanitized directory, keyed by type + id. */
+function mergeStaffDirectory(
+  dir: Array<{ id: string; record: any }>,
+  full: Array<{ id: string; record: any }>
+): Array<{ id: string; record: any }> {
+  const map = new Map<string, { id: string; record: any }>();
+  const keyOf = (r: { id: string; record: any }) => `${r.record?.memberType}:${r.record?.data?.id ?? r.id}`;
+  dir.forEach((r) => map.set(keyOf(r), r));
+  full.forEach((r) => map.set(keyOf(r), r));
+  return Array.from(map.values());
+}
+
 export async function pushStaffMembersToFirestore(
   marketers: Marketer[],
   coordinators: Coordinator[],
@@ -802,6 +1048,20 @@ export async function pushStaffMembersToFirestore(
   accounts: UserAccount[],
   syncState: FirestoreSyncState
 ) {
+  const adminReaders = buildAdminEmailList(accounts);
+  const readersFor = (kind: 'marketer' | 'coordinator' | 'guard', id: string, ownEmail?: string) =>
+    cleanEmailList([
+      ...adminReaders,
+      ownEmail,
+      ...accounts
+        .filter(
+          (a) =>
+            (kind === 'marketer' && a.marketerId === id) ||
+            (kind === 'coordinator' && a.coordinatorId === id) ||
+            (kind === 'guard' && a.guardId === id)
+        )
+        .map((a) => a.email),
+    ]);
   const items: EnvelopeItemInput[] = [
     ...marketers.map((m) => ({
       rawId: `mk_${m.id}`,
@@ -809,6 +1069,7 @@ export async function pushStaffMembersToFirestore(
       status: 'marketer',
       amount: Number(m.commissionRate) || 0,
       record: { memberType: 'marketer', data: m },
+      authorizedEmails: STAFF_NARROW_READERS ? readersFor('marketer', m.id, m.email) : undefined,
     })),
     ...coordinators.map((c) => ({
       rawId: `co_${c.id}`,
@@ -816,6 +1077,7 @@ export async function pushStaffMembersToFirestore(
       status: 'coordinator',
       amount: Number(c.completedTasks) || 0,
       record: { memberType: 'coordinator', data: c },
+      authorizedEmails: STAFF_NARROW_READERS ? readersFor('coordinator', c.id, c.email) : undefined,
     })),
     ...guardsList.map((g) => ({
       rawId: `gd_${g.id}`,
@@ -823,9 +1085,24 @@ export async function pushStaffMembersToFirestore(
       status: 'guard',
       amount: Number(g.salary) || 0,
       record: { memberType: 'guard', data: g },
+      authorizedEmails: STAFF_NARROW_READERS ? readersFor('guard', g.id, (g as any).email) : undefined,
     })),
   ];
   await syncEnvelopeCollection('staffMembers', items, accounts, syncState, { adminOnlyWrite: true });
+
+  // Sanitized directory (no national id / bank / salary) that every authorized staff member may read.
+  try {
+    const directory: EnvelopeItemInput[] = items.map((it) => ({
+      rawId: it.rawId,
+      title: it.title,
+      status: it.status,
+      amount: 0,
+      record: toStaffDirectoryRecord(it.record.memberType, it.record.data),
+    }));
+    await syncEnvelopeCollection('staffDirectory', directory, accounts, syncState, { adminOnlyWrite: true });
+  } catch (err) {
+    console.warn('Staff directory projection sync skipped:', err);
+  }
 }
 
 export async function pushGuardTasksToFirestore(
@@ -908,10 +1185,10 @@ export async function pushSystemStateToFirestore(
 }
 
 const OPERATIONAL_CACHE_PREFIXES = [
+  ...(STAFF_NARROW_READERS ? [] : ['staffMembers/']),
   'bookings/',
   'properties/',
   'adminFeeBoxes/',
-  'staffMembers/',
   'guardTasks/',
   'commissionRequests/',
   'systemStates/',
@@ -927,6 +1204,11 @@ export function hasMissingAuthorizedEmailsInCache(
   if (expectedEmails.length === 0) return false;
 
   for (const [cacheKey, meta] of Object.entries(syncState.metaCache)) {
+    const authSetForStaff = new Set((meta.authorizedEmails || []).map((e) => String(e || '').trim().toLowerCase()));
+    // One-time migration: a full staff record still readable by every account must be re-pushed with narrowed readers.
+    if (STAFF_NARROW_READERS && cacheKey.startsWith('staffMembers/') && authSetForStaff.size > 0 && expectedEmails.every((em) => authSetForStaff.has(em))) {
+      return true;
+    }
     if (!OPERATIONAL_CACHE_PREFIXES.some((prefix) => cacheKey.startsWith(prefix))) continue;
     const authSet = new Set((meta.authorizedEmails || []).map((e) => String(e || '').trim().toLowerCase()));
     if (expectedEmails.some((em) => !authSet.has(em))) {
@@ -1042,6 +1324,7 @@ export async function hydrateFromFirestoreOnce(
 ): Promise<HydrationSnapshotResult> {
   const storeData: StoreData = {};
   const populatedCollections = new Set<string>();
+  syncState.hydrationFailed = new Set<string>();
   if (isPersonalDemoMode()) {
     return { storeData, populatedCollections };
   }
@@ -1060,10 +1343,10 @@ export async function hydrateFromFirestoreOnce(
     return isOwner ? colRef : query(colRef, where('authorizedEmails', 'array-contains', emailNorm));
   };
 
-  // 1. Authorized Users
+  // 1. Authorized Users (always verified from server so deleted/orphan accounts never resurrect from cache)
   try {
     if (isOwner) {
-      const snap = await getDocs(collection(db, 'authorizedUsers'));
+      const snap = await getDocsFromServer(collection(db, 'authorizedUsers'));
       if (!snap.empty) {
         const list: UserAccount[] = [];
         snap.forEach((d) => {
@@ -1110,7 +1393,7 @@ export async function hydrateFromFirestoreOnce(
         }
       }
     } else if (isAdmin) {
-      const snap = await getDocs(
+      const snap = await getDocsFromServer(
         query(collection(db, 'authorizedUsers'), where('adminEmails', 'array-contains', emailNorm))
       );
       if (!snap.empty) {
@@ -1163,7 +1446,7 @@ export async function hydrateFromFirestoreOnce(
       if (ownAcc) {
         if (ownAcc.role === 'admin') {
           try {
-            const adminSnap = await getDocs(
+            const adminSnap = await getDocsFromServer(
               query(collection(db, 'authorizedUsers'), where('adminEmails', 'array-contains', emailNorm))
             );
             if (!adminSnap.empty) {
@@ -1225,7 +1508,12 @@ export async function hydrateFromFirestoreOnce(
 
   const readEnvelopeCollection = async (colName: string) => {
     try {
-      const snap = await getDocs(buildScopedQuery(colName));
+      const q = buildScopedQuery(colName);
+      const snap = colName === 'staffMembers' ? await getDocsFromServer(q) : await getDocs(q);
+      if (snap.empty && snap.metadata.fromCache) {
+        // An empty answer served from the offline cache says nothing about the server.
+        syncState.hydrationFailed?.add(colName);
+      }
       const records: Array<{ id: string; record: any }> = [];
       snap.forEach((d) => {
         const data = d.data() as any;
@@ -1256,24 +1544,33 @@ export async function hydrateFromFirestoreOnce(
       return records;
     } catch (err) {
       console.warn(`Initial ${colName} hydration error:`, err);
+      syncState.hydrationFailed?.add(colName);
       return [];
     }
   };
 
-  const [bookingsRecs, propsRecs, boxRecs, staffRecs, taskRecs, reqRecs, sysRecs] = await Promise.all([
+  const [bookingsRecs, occupancyRecs, propsRecs, boxRecs, staffFullRecs, staffDirRecs, taskRecs, reqRecs, sysRecs] = await Promise.all([
     readEnvelopeCollection('bookings'),
+    OCCUPANCY_PROJECTION && !isAdmin ? readEnvelopeCollection('occupancy') : Promise.resolve([] as Array<{ id: string; record: any }>),
     readEnvelopeCollection('properties'),
     readEnvelopeCollection('adminFeeBoxes'),
     readEnvelopeCollection('staffMembers'),
+    isAdmin ? Promise.resolve([] as Array<{ id: string; record: any }>) : readEnvelopeCollection('staffDirectory'),
     readEnvelopeCollection('guardTasks'),
     readEnvelopeCollection('commissionRequests'),
     readEnvelopeCollection('systemStates'),
   ]);
 
-  if (bookingsRecs.length > 0) storeData.bookings = bookingsRecs.map((r) => r.record as Booking);
+  if (bookingsRecs.length > 0 || occupancyRecs.length > 0) {
+    storeData.bookings = mergeOccupancy(
+      bookingsRecs.map((r) => r.record as Booking),
+      occupancyRecs.map((r) => r.record as Booking)
+    );
+  }
   if (propsRecs.length > 0) storeData.properties = propsRecs.map((r) => r.record as Property);
   if (boxRecs.length > 0) storeData.specialAdminFeeBoxes = boxRecs.map((r) => r.record as SpecialAdminFeeBox);
 
+  const staffRecs = isAdmin ? staffFullRecs : mergeStaffDirectory(staffDirRecs, staffFullRecs);
   if (staffRecs.length > 0) {
     const marketers: Marketer[] = [];
     const coordinators: Coordinator[] = [];
@@ -1577,9 +1874,26 @@ export function subscribeFirestoreRealtime(
     );
   };
 
+  let bookingFullItems: Array<{ id: string; record: any }> = [];
+  let bookingOccItems: Array<{ id: string; record: any }> = [];
+  const emitBookings = () => {
+    callbacks.onBookings?.(
+      mergeOccupancy(
+        bookingFullItems.map((it) => it.record as Booking),
+        bookingOccItems.map((it) => it.record as Booking)
+      )
+    );
+  };
   attachCollectionListener('bookings', (items) => {
-    callbacks.onBookings?.(items.map((it) => it.record as Booking));
+    bookingFullItems = items;
+    emitBookings();
   });
+  if (OCCUPANCY_PROJECTION && !isOwner) {
+    attachCollectionListener('occupancy', (items) => {
+      bookingOccItems = items;
+      emitBookings();
+    });
+  }
 
   attachCollectionListener('properties', (items) => {
     callbacks.onProperties?.(items.map((it) => it.record as Property));
@@ -1589,7 +1903,10 @@ export function subscribeFirestoreRealtime(
     callbacks.onAdminFeeBoxes?.(items.map((it) => it.record as SpecialAdminFeeBox));
   });
 
-  attachCollectionListener('staffMembers', (items) => {
+  let staffFullItems: Array<{ id: string; record: any }> = [];
+  let staffDirItems: Array<{ id: string; record: any }> = [];
+  const emitStaff = () => {
+    const items = isOwner ? staffFullItems : mergeStaffDirectory(staffDirItems, staffFullItems);
     const marketers: Marketer[] = [];
     const coordinators: Coordinator[] = [];
     const guardsList: Guard[] = [];
@@ -1610,7 +1927,17 @@ export function subscribeFirestoreRealtime(
       syncState.knownStaffEmails = Array.from(new Set([...syncState.knownStaffEmails, ...staffEmails]));
     }
     callbacks.onStaffMembers?.({ marketers, coordinators, guardsList });
+  };
+  attachCollectionListener('staffMembers', (items) => {
+    staffFullItems = items;
+    emitStaff();
   });
+  if (!isOwner) {
+    attachCollectionListener('staffDirectory', (items) => {
+      staffDirItems = items;
+      emitStaff();
+    });
+  }
 
   attachCollectionListener('guardTasks', (items) => {
     const tasks: GuardDailyTask[] = [];
